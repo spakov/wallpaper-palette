@@ -1,0 +1,36 @@
+[package]
+name = "wallpaper-palette"
+version = "0.1.0"
+edition = "2024"
+description = "Curate wallpaper sets from declared sources"
+authors = ["Link <3934369+spakov@users.noreply.github.com>"]
+
+# R101: one package can build several binaries; this one builds `wpal`.
+[[bin]]
+name = "wpal"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive"] }
+dirs = "7.0.0"
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
+imagesize = "0.15.0"
+ratatui = { version = "0.30.2", default-features = false, features = ["crossterm"] }
+ratatui-image = { version = "12.0.0", default-features = false, features = ["crossterm"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+sha2 = "0.11.3"
+toml = "1.2.3"
+toml_edit = "0.25.22"
+
+# R101: small, fast release binaries.
+[profile.release]
+lto = true
+strip = true
+codegen-units = 1
+
+# R101: debug builds skip optimizations, and image decoding gets ~20x slower.
+# Optimize dependencies even in dev builds; our own code still compiles fast.
+[profile.dev.package."*"]
+opt-level = 3

@@ -1,0 +1,97 @@
+# wallpaper-palette
+
+Curate wallpaper sets from declared sources, then put them on your desktop or hand them to someone.
+
+```sh
+wpal init                       # starter config
+wpal sync                       # fetch sources, pin them in palette.lock
+wpal browse                     # pick images for sets, with previews (alias: b)
+wpal ls                         # list what's available (* = in a set)
+wpal sets -t dark               # sets tagged #dark
+wpal apply "Catppuccin Mocha"   # make it your wallpaper (KDE Plasma)
+wpal apply --restore            # back to what you had before wpal
+wpal export "Nord" ~/out --email  # plain copies for sharing, split to fit emails
+```
+
+## Browse
+
+Previews use sixel (foot, WezTerm, …), kitty or iTerm2 graphics, and fall back to colored half-blocks.
+
+| Key | |
+|---|---|
+| `j` `k` `g` `G` | move, top, bottom |
+| `^d` `^u` / `^f` `^b` (`PgDn` `PgUp`) | half / full page |
+| `space` | add/remove image in the current set and display |
+| `J` `K` | reorder it within the set (export numbers files in this order) |
+| `[` `]` / `S` | previous/next set / sets panel |
+| `n` / `r` / `D` | new / rename (and retag) / delete the current set |
+| `d` | next display |
+| `/` | filter (`^u` clears, `esc` clears) |
+| `s` / `u` | cycle source / show only the current set, in order |
+| `?` / `q` | all keys / quit (syncs if anything changed). `esc` never quits |
+
+The top center shows your position and the match count (`3/11 of 271` when filtered). A `*` under the preview means the image is in the current set and display. Browse reopens where you left off: set, display, selection, scroll and filter, saved per `palette.toml` in your state dir (`~/.local/state/wallpaper-palette/`). Fit is rated per display: green fits, yellow is acceptable (slight upscale, or ≤35% cropped, like 16:9 on an ultrawide), red is blurry (upscaled >1.5x) or heavily cropped. `sync` reports the yellow and red ones.
+
+If the colors are hard to read in your terminal, use `--no-color` or set `NO_COLOR=1`. Then only bold and reverse video are used, and fit levels are spelled out (`(ok)`, `(bad)`). Previews still show the image.
+
+In the list, `*` and **bold** = in the current set and display, `·` = used in another set; with `u`, numbers show the order. Edits are written to `palette.toml` immediately and keep your comments.
+
+## palette.toml
+
+```toml
+[sources]
+wallpkgs = { git = "https://github.com/NotAShelf/wallpkgs", paths = ["wallpapers/nord"] }
+misc     = { urls = ["https://example.com/foo.png"] }
+mine     = { dir = "~/Pictures/Wallpapers" }
+
+[displays]
+main = "3440x1440"
+tv   = { size = "3840x2160", output = "HDMI-A-2" }  # output: optional, for `apply`
+
+[sets."Nord #dark #work"]
+main = ["wallpkgs:wallpapers/nord/nord-city.png"]
+tv   = ["mine:fog.jpg"]
+```
+
+- **Images** are `source:path`.
+- **Git sources** fetch only file *names* (a partial clone), then check out only the images a set uses. Browsing a 250-image repo costs a few MB.
+- **`palette.lock`** pins each repo's commit and each image's sha256. `sync` honors the pins and works offline; `sync -u` moves to upstream. `apply` and `export` refuse images that changed since they were locked, and sync first if anything's missing.
+- **`sync`** warns when an image is smaller than its display or will crop badly.
+
+## Apply
+
+`wpal apply <set>` sets each display's screen: one image becomes a picture, several become a slideshow.
+
+```toml
+[apply]
+interval = "1d"    # slideshow: 90s, 30m, 12h, 1d (default)
+order = "random"   # or "set": your order from browse (J/K)
+```
+
+- Screens are matched by `output` (see `kscreen-doctor -o`), else by size, physical or scaled. A screen that's off is skipped, and keeps its current wallpaper.
+- A set only changes the displays it lists.
+- The first apply saves your current wallpapers, and `wpal apply --restore` puts them back.
+- Images go in `~/.local/share/wallpaper-palette/applied/` as **hardlinks** (copies across drives). They don't depend on the cache: clearing `~/.cache` can't blank your desktop.
+- KDE Plasma for now. Elsewhere, apply prepares the folders and prints a stable path per display (`applied/<display>`) to point your wallpaper tool at.
+
+## Export
+
+`wpal export <set> <new-folder>` writes self-contained copies for sharing: plain files, no links, nothing that points back to you.
+
+- Names are shuffled (`3fa91c2e.jpg`), and there's no index file. Use `--names ordered` (or `[export] names = "ordered"`) for `01-name.jpg`.
+- Every image is re-encoded, which drops embedded metadata (EXIF: camera, author, GPS). JPEG stays JPEG (quality 90); everything else becomes lossless PNG.
+- `--email` shrinks each image to the smallest size that still covers its screen, saves JPEG (quality 85), and splits files into `part-1/`, `part-2/`… that each fit a 15 MB email, a safe floor for 2026 mail servers. Send one email per part.
+- `--display tv` exports one display. With several displays, each gets a subfolder.
+- The folder must be new or empty: with no marker file, wpal won't overwrite anything.
+
+Config lives in `./palette.toml`, or in your config dir (`wpal paths`).
+
+Needs `git` and `curl` on `PATH`; `apply` on KDE uses `qdbus` and `kscreen-doctor`, which Plasma ships.
+
+## Building
+
+```sh
+cargo build --release   # target/release/wpal
+```
+
+New to Rust? See [RUST101.md](RUST101.md).

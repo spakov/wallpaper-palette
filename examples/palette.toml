@@ -1,0 +1,34 @@
+# wallpaper-palette manifest. `wpal sync` fetches; `wpal export <set>` applies.
+
+# Where images come from. Refer to an image as "source:path/in/source.png".
+[sources]
+# Git: partial + sparse clone, so only `paths` are downloaded. `rev` is optional.
+wallpkgs = { git = "https://github.com/NotAShelf/wallpkgs", paths = ["wallpapers/catppuccin", "wallpapers/nord"] }
+# Single images over https.
+misc = { urls = ["https://raw.githubusercontent.com/NotAShelf/wallpkgs/main/wallpapers/dracula/dracula-ghost.png"] }
+# A local folder.
+# mine = { dir = "~/Pictures/Wallpapers" }
+
+# Your screens: name = "WIDTHxHEIGHT" in real pixels, or a table with the
+# output name `wpal apply` should use (see `kscreen-doctor -o`).
+[displays]
+main = "3440x1440"
+tv = { size = "3840x2160", output = "HDMI-A-2" }
+
+# Sets: "Name #tag #tag", then images per display.
+[sets."Catppuccin Mocha #work #dark"]
+main = ["wallpkgs:wallpapers/catppuccin/catppuccin-astronaut.png"]
+tv = ["wallpkgs:wallpapers/catppuccin/catppuccin-beach.jpg"]
+
+[sets."Nord #dark"]
+main = ["wallpkgs:wallpapers/nord/nord-space-forest.png", "wallpkgs:wallpapers/nord/nord-city.png"]
+tv = ["misc:dracula-ghost.png"]
+
+# `wpal apply`: slideshow timing and order ("random" or "set").
+# [apply]
+# interval = "1d"
+# order = "random"
+
+# `wpal export`: file names, "shuffle" (default) or "ordered". Override with `--names`.
+# [export]
+# names = "ordered"

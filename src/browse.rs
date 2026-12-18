@@ -1,0 +1,1099 @@
+//! `wpal browse`: pick images for sets, with previews in the terminal.
+//!
+//! Previews use sixel, kitty or iTerm2 graphics when the terminal has them,
+//! and colored half-blocks when it doesn't. Decoding happens on a worker
+//! thread, so holding `j` never freezes the UI.
+
+use std::collections::VecDeque;
+use std::fs;
+use std::path::Path;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread;
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use image::imageops::FilterType;
+use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::layout::{Constraint, Layout, Rect, Size};
+use ratatui::style::{Color, Modifier, Style, Stylize};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{
+    Block, Borders, Clear, List, ListItem, ListState, Paragraph, Scrollbar, ScrollbarOrientation,
+    ScrollbarState,
+};
+use ratatui::{DefaultTerminal, Frame};
+use ratatui_image::picker::Picker;
+use ratatui_image::protocol::Protocol;
+use ratatui_image::{Image, Resize};
+use toml_edit::DocumentMut;
+
+use crate::edit;
+use crate::fit::{Fit, Level};
+use crate::manifest::{ImageRef, Manifest};
+use crate::sources::{Cache, Load};
+
+/// Every style the UI uses, in one place, so there's a no-color variant.
+// R101: `Copy` on a struct of small values (Style is a few bytes) makes
+// passing it around as cheap as passing an integer.
+#[derive(Clone, Copy)]
+struct Theme {
+    accent: Style,
+    selected: Style,
+    /// Images in the current set and display.
+    member: Style,
+    dim: Style,
+    good: Style,
+    ok: Style,
+    bad: Style,
+    /// No colors: fit levels need words, since color can't carry them.
+    plain: bool,
+}
+
+impl Theme {
+    /// ANSI colors, so your terminal theme decides the exact shades
+    /// (magenta is pink in Catppuccin).
+    // R101: `const fn` runs at compile time, so these cost nothing at runtime.
+    const fn color() -> Self {
+        let accent = Style::new().fg(Color::Magenta);
+        Theme {
+            accent,
+            selected: accent.add_modifier(Modifier::REVERSED),
+            member: Style::new().add_modifier(Modifier::BOLD),
+            dim: Style::new().add_modifier(Modifier::DIM),
+            good: Style::new().fg(Color::Green),
+            ok: Style::new().fg(Color::Yellow),
+            bad: Style::new().fg(Color::Red),
+            plain: false,
+        }
+    }
+
+    /// `--no-color` / `NO_COLOR`: only bold and reverse, which every terminal
+    /// since the VT100 renders legibly. Dim is out too: some consoles turn it
+    /// into an unreadable color.
+    const fn plain() -> Self {
+        let bold = Style::new().add_modifier(Modifier::BOLD);
+        Theme {
+            accent: bold,
+            selected: Style::new().add_modifier(Modifier::REVERSED),
+            member: bold,
+            dim: Style::new(),
+            good: Style::new(),
+            ok: Style::new(),
+            bad: bold,
+            plain: true,
+        }
+    }
+}
+const THUMBS_KEPT: usize = 24;
+
+/// Run the browser. Returns true if palette.toml changed.
+pub fn run(config: &Path, cache: &Cache, color: bool) -> Result<bool> {
+    let text =
+        fs::read_to_string(config).with_context(|| format!("reading {}", config.display()))?;
+    let doc: DocumentMut = text.parse()?;
+    let m = Manifest::parse(&text)?;
+
+    // R101: `ratatui::init` switches to the alternate screen and raw mode, and
+    // installs a panic hook that restores the terminal even if we crash.
+    // We handle NO_COLOR ourselves (Theme::plain). crossterm also reacts to
+    // it, by writing color codes with empty parameters: `ESC[;m`, which
+    // terminals read as "reset everything", wiping out bold and reverse too.
+    // So tell crossterm to stand down; the plain theme sends no colors anyway.
+    ratatui::crossterm::style::force_color_output(true);
+    let mut terminal = ratatui::init();
+    // Ask the terminal what graphics it supports. Must happen before we read keys.
+    let picker = Picker::from_query_stdio().unwrap_or_else(|_| Picker::halfblocks());
+    let theme = if color {
+        Theme::color()
+    } else {
+        Theme::plain()
+    };
+    let state = crate::state::path_for(config);
+    let result = App::new(config, cache, doc, m, picker, theme).and_then(|mut app| {
+        if let Some(p) = &state {
+            app.restore(&crate::state::Saved::load(p));
+        }
+        app.run(&mut terminal)?;
+        if let Some(p) = &state {
+            // Losing the state is harmless, so a failed save isn't an error.
+            let _ = app.snapshot().save(p);
+        }
+        Ok(app.dirty)
+    });
+    ratatui::restore();
+    result
+}
+
+// ---------------------------------------------------------------------------
+// Preview worker: one background thread, talking over two channels.
+
+/// (image id, columns, rows): a thumbnail is specific to its size on screen.
+type Key = (String, u16, u16);
+
+struct Request {
+    key: Key,
+    load: Load,
+    area: Size,
+}
+
+struct Response {
+    key: Key,
+    result: Result<Thumb, String>,
+}
+
+struct Thumb {
+    protocol: Protocol,
+    dims: (u32, u32),
+}
+
+// R101: "fearless concurrency". `mpsc` = multi-producer, single-consumer
+// channel. Values *move* through it: once sent, the sender can't touch them.
+// `move ||` moves `picker` into the thread, so no other thread can touch it.
+// Sharing something by accident won't compile.
+fn spawn_worker(picker: Picker) -> (Sender<Request>, Receiver<Response>) {
+    let (req_tx, req_rx) = mpsc::channel::<Request>();
+    let (res_tx, res_rx) = mpsc::channel::<Response>();
+    thread::spawn(move || {
+        // `recv` blocks until a request arrives, and errors when the UI quits.
+        while let Ok(mut req) = req_rx.recv() {
+            // Skip requests that piled up while we were busy: only the newest matters.
+            while let Ok(newer) = req_rx.try_recv() {
+                req = newer;
+            }
+            let result = render(&picker, &req).map_err(|e| format!("{e:#}"));
+            if res_tx
+                .send(Response {
+                    key: req.key,
+                    result,
+                })
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+    (req_tx, res_rx)
+}
+
+fn render(picker: &Picker, req: &Request) -> Result<Thumb> {
+    let bytes = req.load.read()?;
+    let img = image::load_from_memory(&bytes).context("can't decode this format")?;
+    let dims = (img.width(), img.height());
+    // Downscale with a smooth filter first; the widget's own resize is nearest-neighbor.
+    let font = picker.font_size();
+    let px_w = u32::from(req.area.width) * u32::from(font.width);
+    let px_h = u32::from(req.area.height) * u32::from(font.height);
+    let img = if img.width() > px_w || img.height() > px_h {
+        img.resize(px_w, px_h, FilterType::Triangle)
+    } else {
+        img
+    };
+    let protocol = picker.new_protocol(img, req.area, Resize::Fit(None))?;
+    Ok(Thumb { protocol, dims })
+}
+
+// ---------------------------------------------------------------------------
+// App state
+
+struct Item {
+    img: ImageRef,
+    id: String,
+    name: String,
+    dir: String,
+}
+
+// R101: `PartialEq` lets us compare modes with `==`; `Clone, Copy` lets us
+// copy a mode out of `self` without borrowing it.
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    Normal,
+    Filter,
+    NewSet,
+    Rename,
+    ConfirmDelete,
+}
+
+struct Areas {
+    header: Rect,
+    list: Rect,
+    preview: Rect,
+    image: Rect,
+    /// One line under the image, for the "in this set" mark.
+    mark: Rect,
+    info: Rect,
+    footer: Rect,
+}
+
+fn areas(area: Rect) -> Areas {
+    use Constraint::{Fill, Length, Percentage};
+    // R101: destructuring an array: `areas()` returns [Rect; 3], we name each.
+    let [header, body, footer] = Layout::vertical([Length(1), Fill(1), Length(1)]).areas(area);
+    let [list, preview] = Layout::horizontal([Percentage(40), Percentage(60)]).areas(body);
+    let inner = Block::new().borders(Borders::LEFT).inner(preview);
+    let inner = Rect {
+        x: inner.x + 1,
+        width: inner.width.saturating_sub(1),
+        ..inner
+    };
+    let [image, mark, info] = Layout::vertical([Fill(1), Length(1), Length(3)]).areas(inner);
+    Areas {
+        header,
+        list,
+        preview,
+        image,
+        mark,
+        info,
+        footer,
+    }
+}
+
+// R101: `App<'a>` borrows `config` and `cache` from `run`'s caller. The
+// lifetime says "an App can't outlive what it borrows". The compiler checks it.
+struct App<'a> {
+    config: &'a Path,
+    cache: &'a Cache,
+    doc: DocumentMut,
+    m: Manifest,
+    items: Vec<Item>,
+    /// Indices into `items` that pass the current filters.
+    view: Vec<usize>,
+    list: ListState,
+    list_height: u16,
+    filter: String,
+    source: Option<String>,
+    used_only: bool,
+    /// The sets panel: an overlay where j/k pick the current set.
+    sets_open: bool,
+    help_open: bool,
+    set: usize,
+    display: usize,
+    mode: Mode,
+    input: String,
+    status: String,
+    dirty: bool,
+    thumbs: VecDeque<(Key, Thumb)>,
+    failed: Option<(Key, String)>,
+    requested: Option<Key>,
+    tx: Sender<Request>,
+    rx: Receiver<Response>,
+    t: Theme,
+}
+
+impl<'a> App<'a> {
+    fn new(
+        config: &'a Path,
+        cache: &'a Cache,
+        doc: DocumentMut,
+        m: Manifest,
+        picker: Picker,
+        t: Theme,
+    ) -> Result<Self> {
+        let (tx, rx) = spawn_worker(picker);
+        let mut app = App {
+            config,
+            cache,
+            doc,
+            m,
+            items: Vec::new(),
+            view: Vec::new(),
+            list: ListState::default(),
+            list_height: 10,
+            filter: String::new(),
+            source: None,
+            used_only: false,
+            sets_open: false,
+            help_open: false,
+            set: 0,
+            display: 0,
+            mode: Mode::Normal,
+            input: String::new(),
+            status: String::new(),
+            dirty: false,
+            thumbs: VecDeque::new(),
+            failed: None,
+            requested: None,
+            tx,
+            rx,
+            t,
+        };
+        app.load_items();
+        app.refresh_view();
+        Ok(app)
+    }
+
+    fn load_items(&mut self) {
+        let mut missing = Vec::new();
+        for (name, src) in &self.m.sources {
+            let Ok(paths) = self.cache.list(name, src) else {
+                missing.push(name.as_str());
+                continue;
+            };
+            for rel in paths {
+                let (dir, file) = rel.rsplit_once('/').unwrap_or(("", &rel));
+                self.items.push(Item {
+                    img: ImageRef {
+                        source: name.clone(),
+                        path: rel.clone(),
+                    },
+                    id: format!("{name}:{rel}"),
+                    name: file.to_string(),
+                    dir: if dir.is_empty() {
+                        format!("{name}:")
+                    } else {
+                        format!("{name}:{dir}/")
+                    },
+                });
+            }
+        }
+        if !missing.is_empty() {
+            self.status = format!("not fetched: {} (run wpal sync)", missing.join(", "));
+        }
+    }
+
+    // --- current selections ---
+
+    fn set_key(&self) -> Option<&String> {
+        self.m.sets.keys().nth(self.set)
+    }
+
+    fn display_name(&self) -> Option<&String> {
+        self.m.displays.keys().nth(self.display)
+    }
+
+    fn selected(&self) -> Option<&Item> {
+        let i = *self.view.get(self.list.selected()?)?;
+        self.items.get(i)
+    }
+
+    /// Images in the current set on the current display, in order.
+    fn target(&self) -> &[ImageRef] {
+        let (Some(set), Some(display)) = (self.set_key(), self.display_name()) else {
+            return &[];
+        };
+        // R101: `map_or` = "use this default if None, else transform".
+        self.m.sets[set].get(display).map_or(&[], Vec::as_slice)
+    }
+
+    fn refresh_view(&mut self) {
+        let keep = self.selected().map(|i| i.id.clone());
+        let needle = self.filter.to_lowercase();
+        let target = self.target();
+        // R101: building the new Vec borrows `self` immutably (target, items)…
+        let view: Vec<usize> = self
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(_, it)| self.source.as_ref().is_none_or(|s| *s == it.img.source))
+            .filter(|(_, it)| needle.is_empty() || it.id.to_lowercase().contains(&needle))
+            .filter(|(_, it)| !self.used_only || target.contains(&it.img))
+            .map(|(i, _)| i)
+            .collect();
+        // In "in set" mode, show the set's own order, since that's what J/K change.
+        let mut view = view;
+        if self.used_only {
+            view.sort_by_key(|&i| target.iter().position(|t| *t == self.items[i].img));
+        }
+        // …and only after those borrows end may we mutate `self`.
+        self.view = view;
+        let pos = keep
+            .and_then(|id| self.view.iter().position(|&i| self.items[i].id == id))
+            .unwrap_or(0);
+        self.list.select(if self.view.is_empty() {
+            None
+        } else {
+            Some(pos)
+        });
+    }
+
+    // --- state between sessions ---
+
+    fn restore(&mut self, s: &crate::state::Saved) {
+        // R101: `if let Some(x) = a && let Some(y) = b(x)`: a let chain with
+        // two patterns. Each step only runs if the one before matched.
+        if let Some(set) = &s.set
+            && let Some(i) = self.m.sets.keys().position(|k| k == set)
+        {
+            self.set = i;
+        }
+        if let Some(d) = &s.display
+            && let Some(i) = self.m.displays.keys().position(|k| k == d)
+        {
+            self.display = i;
+        }
+        self.source = s
+            .source
+            .clone()
+            .filter(|src| self.m.sources.contains_key(src));
+        self.filter = s.filter.clone();
+        self.used_only = s.used_only;
+        self.refresh_view();
+        if let Some(id) = &s.selected
+            && let Some(pos) = self.view.iter().position(|&i| self.items[i].id == *id)
+        {
+            self.list.select(Some(pos));
+        }
+        // ratatui corrects the offset on the next draw if it would hide the selection.
+        *self.list.offset_mut() = s.offset;
+    }
+
+    fn snapshot(&self) -> crate::state::Saved {
+        crate::state::Saved {
+            set: self.set_key().cloned(),
+            display: self.display_name().cloned(),
+            selected: self.selected().map(|i| i.id.clone()),
+            offset: self.list.offset(),
+            source: self.source.clone(),
+            filter: self.filter.clone(),
+            used_only: self.used_only,
+        }
+    }
+
+    // --- editing ---
+
+    /// Apply an edit to palette.toml: in memory, validated, then written.
+    // R101: generics + closures. `f` is any function that edits a document and
+    // returns some `T`. We don't care what `T` is; the caller gets it back.
+    fn apply<T>(&mut self, f: impl FnOnce(&mut DocumentMut) -> Result<T>) -> Result<T> {
+        let mut doc = self.doc.clone();
+        let out = f(&mut doc)?;
+        let text = doc.to_string();
+        let m = Manifest::parse(&text).context("edit produced an invalid palette.toml")?;
+        write_atomic(self.config, &text)?;
+        self.doc = doc;
+        self.m = m;
+        self.dirty = true;
+        Ok(out)
+    }
+
+    fn toggle(&mut self) {
+        let Some(id) = self.selected().map(|i| i.id.clone()) else {
+            return;
+        };
+        let (Some(set), Some(display)) = (self.set_key().cloned(), self.display_name().cloned())
+        else {
+            self.status = "no set yet: press n".into();
+            return;
+        };
+        self.status = match self.apply(|doc| edit::toggle(doc, &set, &display, &id)) {
+            Ok(true) => format!("+ {id}"),
+            Ok(false) => format!("- {id}"),
+            Err(e) => format!("{e:#}"),
+        };
+        self.refresh_view();
+    }
+
+    fn new_set(&mut self, name: String) {
+        let name = name.trim().to_string();
+        self.status = match self.apply(|doc| edit::new_set(doc, &name)) {
+            Ok(()) => {
+                self.set = self.m.sets.keys().position(|k| *k == name).unwrap_or(0);
+                format!("new set {name}")
+            }
+            Err(e) => format!("{e:#}"),
+        };
+        self.refresh_view();
+    }
+
+    fn rename_set(&mut self, new: String) {
+        let Some(old) = self.set_key().cloned() else {
+            return;
+        };
+        let new = new.trim().to_string();
+        self.status = match self.apply(|doc| edit::rename_set(doc, &old, &new)) {
+            Ok(()) => {
+                self.set = self.m.sets.keys().position(|k| *k == new).unwrap_or(0);
+                format!("renamed to {new}")
+            }
+            Err(e) => format!("{e:#}"),
+        };
+        self.refresh_view();
+    }
+
+    fn delete_set(&mut self) {
+        let Some(key) = self.set_key().cloned() else {
+            return;
+        };
+        self.status = match self.apply(|doc| edit::delete_set(doc, &key)) {
+            Ok(()) => {
+                self.set = self.set.min(self.m.sets.len().saturating_sub(1));
+                format!("deleted {key}")
+            }
+            Err(e) => format!("{e:#}"),
+        };
+        self.refresh_view();
+    }
+
+    fn reorder(&mut self, delta: isize) {
+        let Some(item) = self.selected() else { return };
+        if !self.target().contains(&item.img) {
+            self.status = "not in this set".into();
+            return;
+        }
+        let id = item.id.clone();
+        let (Some(set), Some(display)) = (self.set_key().cloned(), self.display_name().cloned())
+        else {
+            return;
+        };
+        if let Err(e) = self.apply(|doc| edit::move_image(doc, &set, &display, &id, delta)) {
+            self.status = format!("{e:#}");
+        }
+        self.refresh_view();
+    }
+
+    /// Start typing into the footer.
+    fn prompt(&mut self, mode: Mode, initial: String) {
+        self.input = initial;
+        self.mode = mode;
+    }
+
+    // --- previews ---
+
+    fn request_preview(&mut self, image_area: Rect) {
+        let Some(item) = self.selected() else { return };
+        let key: Key = (item.id.clone(), image_area.width, image_area.height);
+        let cached = self.thumbs.iter().any(|(k, _)| *k == key);
+        let failed = self.failed.as_ref().is_some_and(|(k, _)| *k == key);
+        if cached || failed || self.requested.as_ref() == Some(&key) || image_area.area() == 0 {
+            return;
+        }
+        let load = self
+            .cache
+            .loader(&item.img, &self.m.sources[&item.img.source]);
+        let area = Size::new(image_area.width, image_area.height);
+        // If the worker is gone, there's nothing useful to do but not preview.
+        let _ = self.tx.send(Request {
+            key: key.clone(),
+            load,
+            area,
+        });
+        self.requested = Some(key);
+    }
+
+    /// Take finished previews. Returns true if any arrived.
+    fn receive(&mut self) -> bool {
+        let mut any = false;
+        while let Ok(res) = self.rx.try_recv() {
+            any = true;
+            match res.result {
+                Ok(thumb) => {
+                    self.thumbs.push_back((res.key, thumb));
+                    if self.thumbs.len() > THUMBS_KEPT {
+                        self.thumbs.pop_front();
+                    }
+                }
+                Err(e) => self.failed = Some((res.key, e)),
+            }
+        }
+        any
+    }
+
+    // --- main loop ---
+
+    fn run(&mut self, terminal: &mut DefaultTerminal) -> Result<()> {
+        loop {
+            let size = terminal.size()?;
+            let a = areas(Rect::new(0, 0, size.width, size.height));
+            self.list_height = a.list.height;
+            self.request_preview(a.image);
+            if self.receive() {
+                // Graphics protocols draw outside ratatui's cell grid; a full
+                // repaint clears leftovers from the previous image.
+                terminal.clear()?;
+            }
+            terminal.draw(|f| self.draw(f))?;
+
+            if event::poll(Duration::from_millis(50))? {
+                // R101: Windows reports key release too; only act on presses.
+                if let Event::Key(k) = event::read()?
+                    && k.kind == KeyEventKind::Press
+                    && !self.key(k)
+                {
+                    return Ok(());
+                }
+            }
+        }
+    }
+
+    /// Handle a key. Returns false to quit.
+    fn key(&mut self, k: KeyEvent) -> bool {
+        if self.help_open {
+            self.help_open = false;
+            return true;
+        }
+        match self.mode {
+            Mode::Normal if self.sets_open => self.sets_key(k),
+            Mode::Normal => self.normal_key(k),
+            Mode::ConfirmDelete => {
+                if k.code == KeyCode::Char('y') {
+                    self.delete_set();
+                }
+                self.mode = Mode::Normal;
+                true
+            }
+            Mode::Filter | Mode::NewSet | Mode::Rename => {
+                self.text_key(k);
+                true
+            }
+        }
+    }
+
+    fn text_key(&mut self, k: KeyEvent) {
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        let mode = self.mode;
+        match k.code {
+            KeyCode::Enter => {
+                let text = std::mem::take(&mut self.input);
+                self.mode = Mode::Normal;
+                match mode {
+                    Mode::NewSet => self.new_set(text),
+                    Mode::Rename => self.rename_set(text),
+                    _ => {}
+                }
+                return;
+            }
+            KeyCode::Esc => {
+                if mode == Mode::Filter {
+                    self.filter.clear();
+                    self.refresh_view();
+                }
+                self.input.clear();
+                self.mode = Mode::Normal;
+                return;
+            }
+            KeyCode::Backspace => {
+                self.input.pop();
+            }
+            // Readline habits: Ctrl-U clears, Ctrl-W deletes a word.
+            KeyCode::Char('u') if ctrl => self.input.clear(),
+            KeyCode::Char('w') if ctrl => {
+                let trimmed = self.input.trim_end();
+                let cut = trimmed.rfind(' ').map_or(0, |i| i + 1);
+                self.input.truncate(cut);
+            }
+            KeyCode::Char(_) if ctrl => {}
+            KeyCode::Char(c) => self.input.push(c),
+            _ => {}
+        }
+        // Filter as you type.
+        if mode == Mode::Filter {
+            self.filter = self.input.clone();
+            self.refresh_view();
+        }
+    }
+
+    /// Keys that work the same in the image list and the sets panel.
+    /// Returns None if the key isn't one of them.
+    fn shared_key(&mut self, k: KeyEvent) -> Option<bool> {
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        match k.code {
+            KeyCode::Char('q') => return Some(false),
+            KeyCode::Char('c') if ctrl => return Some(false),
+            KeyCode::Char('?') => self.help_open = true,
+            KeyCode::Char(']') => self.cycle_set(1),
+            KeyCode::Char('[') => self.cycle_set(-1),
+            KeyCode::Char('d') if !ctrl => {
+                self.display = (self.display + 1) % self.m.displays.len().max(1);
+                self.refresh_view();
+            }
+            KeyCode::Char('n') => self.prompt(Mode::NewSet, String::new()),
+            KeyCode::Char('r') => match self.set_key().cloned() {
+                Some(key) => self.prompt(Mode::Rename, key),
+                None => self.status = "no set yet: press n".into(),
+            },
+            KeyCode::Char('D') if self.set_key().is_some() => self.mode = Mode::ConfirmDelete,
+            _ => return None,
+        }
+        Some(true)
+    }
+
+    fn sets_key(&mut self, k: KeyEvent) -> bool {
+        self.status.clear();
+        match k.code {
+            KeyCode::Char('j') | KeyCode::Down => self.cycle_set(1),
+            KeyCode::Char('k') | KeyCode::Up => self.cycle_set(-1),
+            KeyCode::Char('S') | KeyCode::Esc | KeyCode::Enter => self.sets_open = false,
+            _ => return self.shared_key(k).unwrap_or(true),
+        }
+        true
+    }
+
+    fn normal_key(&mut self, k: KeyEvent) -> bool {
+        self.status.clear();
+        if let Some(keep_going) = self.shared_key(k) {
+            return keep_going;
+        }
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        let page = usize::from(self.list_height / 2).max(1);
+        let full = usize::from(self.list_height.saturating_sub(1)).max(1);
+        match k.code {
+            // Esc backs out of things (a filter); only q quits.
+            KeyCode::Esc if !self.filter.is_empty() => {
+                self.filter.clear();
+                self.refresh_view();
+            }
+            KeyCode::Char('j') | KeyCode::Down => self.move_by(1),
+            KeyCode::Char('k') | KeyCode::Up => self.move_by(-1),
+            KeyCode::Char('d') if ctrl => self.move_by(page as isize),
+            KeyCode::Char('u') if ctrl => self.move_by(-(page as isize)),
+            // vi/less full pages.
+            KeyCode::Char('f') if ctrl => self.move_by(full as isize),
+            KeyCode::Char('b') if ctrl => self.move_by(-(full as isize)),
+            KeyCode::PageDown => self.move_by(full as isize),
+            KeyCode::PageUp => self.move_by(-(full as isize)),
+            KeyCode::Char('g') | KeyCode::Home => self.move_by(isize::MIN),
+            KeyCode::Char('G') | KeyCode::End => self.move_by(isize::MAX),
+            KeyCode::Char(' ') | KeyCode::Enter => self.toggle(),
+            KeyCode::Char('J') => self.reorder(1),
+            KeyCode::Char('K') => self.reorder(-1),
+            KeyCode::Char('S') => self.sets_open = true,
+            KeyCode::Char('s') => self.cycle_source(),
+            KeyCode::Char('u') => {
+                self.used_only = !self.used_only;
+                self.refresh_view();
+            }
+            KeyCode::Char('/') => self.prompt(Mode::Filter, self.filter.clone()),
+            _ => {}
+        }
+        true
+    }
+
+    fn move_by(&mut self, delta: isize) {
+        if self.view.is_empty() {
+            return;
+        }
+        let last = self.view.len() - 1;
+        let cur = self.list.selected().unwrap_or(0);
+        // R101: integer overflow is a bug Rust takes seriously (it panics in
+        // debug builds). `saturating_add_signed` clamps instead.
+        let next = cur.saturating_add_signed(delta).min(last);
+        self.list.select(Some(next));
+    }
+
+    fn cycle_set(&mut self, step: isize) {
+        let n = self.m.sets.len();
+        if n > 0 {
+            self.set = (self.set as isize + step).rem_euclid(n as isize) as usize;
+            self.refresh_view();
+        }
+    }
+
+    fn cycle_source(&mut self) {
+        // R101: `Option` chains read top to bottom: find the current source's
+        // position, take the next one, or wrap around to "all" (None).
+        let names: Vec<&String> = self.m.sources.keys().collect();
+        let next = match &self.source {
+            None => names.first().map(|s| s.to_string()),
+            Some(cur) => names
+                .iter()
+                .position(|n| *n == cur)
+                .and_then(|i| names.get(i + 1))
+                .map(|s| s.to_string()),
+        };
+        self.source = next;
+        self.refresh_view();
+    }
+
+    // --- drawing ---
+
+    fn draw(&mut self, f: &mut Frame) {
+        let a = areas(f.area());
+        let (left, center, right) = self.header();
+        f.render_widget(left, a.header);
+        f.render_widget(center.centered(), a.header);
+        f.render_widget(right.right_aligned(), a.header);
+        self.draw_list(f, a.list);
+        f.render_widget(
+            Block::new().borders(Borders::LEFT).border_style(self.t.dim),
+            a.preview,
+        );
+        self.draw_scrollbar(f, a.list, a.preview);
+        self.draw_preview(f, a.image, a.info);
+        if let Some(item) = self.selected()
+            && self.target().contains(&item.img)
+        {
+            f.render_widget(
+                Line::styled("*", self.t.accent.patch(self.t.member)).centered(),
+                a.mark,
+            );
+        }
+        f.render_widget(self.footer(), a.footer);
+        // Overlays sit over the list, never over the preview: terminal
+        // graphics are drawn on top of text, and would cover them.
+        if self.help_open {
+            self.draw_help(f, a.list);
+        } else if self.sets_open {
+            self.draw_sets(f, a.list);
+        }
+    }
+
+    fn draw_sets(&self, f: &mut Frame, area: Rect) {
+        let items: Vec<ListItem> = self
+            .m
+            .sets
+            .iter()
+            .map(|(key, displays)| {
+                let k = crate::manifest::parse_set_key(key);
+                let mut spans = vec![Span::raw(k.name)];
+                for t in k.tags {
+                    spans.push(Span::raw(format!(" #{t}")).style(self.t.dim));
+                }
+                let counts: Vec<String> = displays
+                    .iter()
+                    .map(|(d, i)| format!("{d}:{}", i.len()))
+                    .collect();
+                spans.push(Span::raw(format!("  {}", counts.join(" "))).style(self.t.dim));
+                ListItem::new(Line::from(spans))
+            })
+            .collect();
+        let block = Block::bordered()
+            .title(" sets ")
+            .title_bottom(" j/k pick  n new  r rename  D delete  enter done ");
+        let list = List::new(items)
+            .block(block)
+            .highlight_style(self.t.selected);
+        let mut state = ListState::default().with_selected(Some(self.set));
+        f.render_widget(Clear, area);
+        f.render_stateful_widget(list, area, &mut state);
+    }
+
+    fn draw_help(&self, f: &mut Frame, area: Rect) {
+        const KEYS: &[(&str, &str)] = &[
+            ("j k g G", "move, top, bottom"),
+            ("^d ^u / ^f ^b", "half / full page"),
+            ("space", "add/remove in set + display"),
+            ("J K", "reorder within set"),
+            ("[ ]", "previous/next set"),
+            ("S", "sets panel"),
+            ("n r D", "new / rename+retag / delete set"),
+            ("d", "next display"),
+            ("s", "cycle source"),
+            ("u", "only this set (in order)"),
+            ("/", "filter, ^u clears, esc clears"),
+            ("q", "quit (syncs if changed)"),
+        ];
+        let lines: Vec<Line> = KEYS
+            .iter()
+            .map(|(k, what)| {
+                Line::from(vec![
+                    Span::raw(format!("{k:>14}  ")).style(self.t.accent),
+                    Span::raw(*what),
+                ])
+            })
+            .collect();
+        f.render_widget(Clear, area);
+        f.render_widget(
+            Paragraph::new(lines).block(Block::bordered().title(" keys ")),
+            area,
+        );
+    }
+
+    fn header(&self) -> (Line<'_>, Line<'_>, Line<'_>) {
+        let mut spans = Vec::new();
+        match self.set_key() {
+            Some(key) => {
+                let k = crate::manifest::parse_set_key(key);
+                spans.push(Span::styled(k.name, self.t.accent.bold()));
+                for t in k.tags {
+                    spans.push(Span::raw(format!(" #{t}")).style(self.t.dim));
+                }
+            }
+            None => spans.push(Span::raw("no sets").style(self.t.dim)),
+        }
+        if let Some(d) = self.display_name() {
+            spans.push(Span::raw("  › ").style(self.t.dim));
+            spans.push(Span::raw(d.clone()).bold());
+            spans.push(Span::raw(format!(" {}", self.m.displays[d].size)).style(self.t.dim));
+        }
+        // "where am I / how many match", plus the total when filtered.
+        let at = self.list.selected().map_or(0, |i| i + 1);
+        let mut center = vec![Span::raw(format!("{at}/{}", self.view.len())).bold()];
+        if self.view.len() != self.items.len() {
+            center.push(Span::raw(format!(" of {}", self.items.len())).style(self.t.dim));
+        }
+        let mut tags = Vec::new();
+        if !self.filter.is_empty() {
+            tags.push(format!("/{}", self.filter));
+        }
+        if let Some(s) = &self.source {
+            tags.push(s.clone());
+        }
+        if self.used_only {
+            tags.push("in set".into());
+        }
+        let right = Line::raw(tags.join("  ")).style(self.t.dim);
+        (Line::from(spans), Line::from(center), right)
+    }
+
+    fn draw_list(&mut self, f: &mut Frame, area: Rect) {
+        let target = self.target();
+        let used = self.m.referenced_images();
+        let numbered = self.used_only;
+        let items: Vec<ListItem> = self
+            .view
+            .iter()
+            .map(|&i| {
+                let it = &self.items[i];
+                // Plain ASCII/Latin-1 marks: some fonts ship blank glyphs for
+                // fancier symbols like U+25CF, and those never fall back.
+                let pos = target.iter().position(|t| *t == it.img);
+                let mark = if let (true, Some(n)) = (numbered, pos) {
+                    Span::styled(format!("{:>2} ", n + 1), self.t.accent.patch(self.t.member))
+                } else if pos.is_some() {
+                    Span::styled("* ", self.t.accent.patch(self.t.member))
+                } else if used.contains(&it.img) {
+                    Span::raw("· ").style(self.t.dim)
+                } else {
+                    Span::raw("  ")
+                };
+                ListItem::new(Line::from(vec![
+                    mark,
+                    // R101: `if` is an expression, so it can pick a value inline.
+                    Span::styled(
+                        it.name.as_str(),
+                        if pos.is_some() {
+                            self.t.member
+                        } else {
+                            Style::new()
+                        },
+                    ),
+                    Span::raw(format!("  {}", it.dir)).style(self.t.dim),
+                ]))
+            })
+            .collect();
+        let list = List::new(items).highlight_style(self.t.selected);
+        f.render_stateful_widget(list, area, &mut self.list);
+    }
+
+    /// Scroll indicator drawn *on* the preview's left border: the border is
+    /// the track, and only the thumb stands out.
+    fn draw_scrollbar(&self, f: &mut Frame, list: Rect, border: Rect) {
+        // `offset()` (first visible row) was updated when the list rendered.
+        let height = usize::from(list.height);
+        if self.view.len() > height {
+            let bar_area = Rect {
+                width: 1,
+                height: list.height,
+                ..border
+            };
+            let mut state = ScrollbarState::new(self.view.len() - height + 1)
+                .viewport_content_length(height)
+                .position(self.list.offset());
+            let bar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+                .begin_symbol(None)
+                .end_symbol(None)
+                .track_symbol(Some("│"))
+                .track_style(self.t.dim)
+                .thumb_symbol("┃")
+                .thumb_style(self.t.accent);
+            f.render_stateful_widget(bar, bar_area, &mut state);
+        }
+    }
+
+    fn draw_preview(&self, f: &mut Frame, image: Rect, info: Rect) {
+        let Some(item) = self.selected() else { return };
+        let key: Key = (item.id.clone(), image.width, image.height);
+
+        if let Some((_, thumb)) = self.thumbs.iter().find(|(k, _)| *k == key) {
+            // Center the image in its area.
+            let s = thumb.protocol.size();
+            let x = image.x + image.width.saturating_sub(s.width) / 2;
+            let y = image.y + image.height.saturating_sub(s.height) / 2;
+            let at = Rect::new(x, y, s.width.min(image.width), s.height.min(image.height));
+            f.render_widget(Image::new(&thumb.protocol), at);
+
+            let (w, h) = thumb.dims;
+            let lines = vec![
+                Line::from(vec![
+                    Span::raw(format!("{w}x{h}  ")).bold(),
+                    Span::raw(item.id.as_str()).style(self.t.dim),
+                ]),
+                self.fit_line(w, h),
+                self.membership(&item.img),
+            ];
+            f.render_widget(Paragraph::new(lines), info);
+        } else {
+            let msg = match &self.failed {
+                Some((k, e)) if *k == key => Line::raw(e.as_str()).style(self.t.bad),
+                _ => Line::raw("…").style(self.t.dim),
+            };
+            f.render_widget(Paragraph::new(msg), image);
+        }
+    }
+
+    /// "main: crops 25% · tv: fits", each colored by how well it fits.
+    fn fit_line(&self, w: u32, h: u32) -> Line<'_> {
+        let current = self.display_name();
+        let mut spans = Vec::new();
+        for (name, display) in &self.m.displays {
+            let size = &display.size;
+            if !spans.is_empty() {
+                spans.push(Span::raw(" · ").style(self.t.dim));
+            }
+            let fit = Fit::of(w, h, *size);
+            let (style, word) = match fit.level {
+                Level::Good => (self.t.good, ""),
+                Level::Ok => (self.t.ok, " (ok)"),
+                Level::Bad => (self.t.bad, " (bad)"),
+            };
+            let word = if self.t.plain { word } else { "" };
+            let mut span = Span::styled(format!("{name}: {fit}{word}"), style);
+            if Some(name) == current {
+                span = span.bold();
+            }
+            spans.push(span);
+        }
+        Line::from(spans)
+    }
+
+    /// "Nord: main · Catppuccin Mocha: tv"
+    fn membership(&self, img: &ImageRef) -> Line<'_> {
+        let mut parts = Vec::new();
+        for (key, displays) in &self.m.sets {
+            for (d, imgs) in displays {
+                if imgs.contains(img) {
+                    parts.push(format!("{}: {d}", crate::manifest::parse_set_key(key).name));
+                }
+            }
+        }
+        Line::raw(parts.join(" · ")).style(self.t.dim)
+    }
+
+    fn footer(&self) -> Line<'_> {
+        match self.mode {
+            Mode::Filter => Line::from(vec![
+                Span::raw("/").style(self.t.accent),
+                Span::raw(format!("{}▏", self.input)),
+            ]),
+            Mode::NewSet | Mode::Rename => Line::from(vec![
+                Span::raw(if self.mode == Mode::NewSet {
+                    "new set: "
+                } else {
+                    "rename: "
+                })
+                .style(self.t.accent),
+                Span::raw(format!("{}▏", self.input)),
+                Span::raw("   Name #tag #tag").style(self.t.dim),
+            ]),
+            Mode::ConfirmDelete => Line::from(vec![
+                Span::raw("delete ").style(self.t.bad),
+                Span::raw(self.set_key().map_or("", String::as_str)),
+                Span::raw("? y/n").style(self.t.bad),
+            ]),
+            Mode::Normal if !self.status.is_empty() => Line::raw(self.status.as_str()),
+            Mode::Normal => {
+                Line::raw("space add/remove  [ ] set  S sets  d display  / filter  ? keys  q quit")
+                    .style(self.t.dim)
+            }
+        }
+    }
+}
+
+/// Write via a temp file + rename, so a crash never leaves half a config.
+/// Follows symlinks first, so a symlinked palette.toml stays a symlink.
+fn write_atomic(path: &Path, text: &str) -> Result<()> {
+    let real = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let tmp = real.with_extension("toml.tmp");
+    fs::write(&tmp, text).with_context(|| format!("writing {}", tmp.display()))?;
+    fs::rename(&tmp, &real).with_context(|| format!("replacing {}", real.display()))?;
+    Ok(())
+}
