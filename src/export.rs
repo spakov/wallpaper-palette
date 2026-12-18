@@ -5,23 +5,26 @@
 //! because a plain copy keeps embedded metadata (EXIF: camera, author,
 //! sometimes GPS). `--email` also shrinks images to their screen size,
 //! switches to JPEG and splits the files into parts that fit in one email.
+//!
+//! Images with a crop anchor are cut to the screen's shape. A span's images
+//! are cut into one piece per screen, in a subfolder per screen, with the
+//! same name in each so pieces pair up. Other images stay whole.
 
 use std::collections::BTreeSet;
 use std::fs;
-use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result, bail};
-use image::codecs::jpeg::JpegEncoder;
-use image::codecs::png::{CompressionType, FilterType as PngFilter, PngEncoder};
-use image::imageops::FilterType;
-use image::{DynamicImage, ImageFormat, ImageReader};
+use anyhow::{Result, bail};
 use serde::Deserialize;
 
 use crate::applied::verify;
+use crate::crop::{Anchor, Layout};
+use crate::imaging::{
+    self, decode, encode_like, jpeg, needs_cut, pieces, shrink_to_cover, shrink_to_screen,
+};
 use crate::lock::Lock;
-use crate::manifest::{Manifest, Size};
+use crate::manifest::Manifest;
 use crate::sources::{Cache, sha256_hex};
 
 /// How exported files are named.
@@ -55,12 +58,19 @@ pub struct Options {
     pub names: Naming,
 }
 
-/// One encoded image, ready to write.
+/// One encoded image, ready to write: one piece per screen (just one,
+/// unless it's a span).
 struct Encoded {
     /// Name it had in the set, for `ordered` naming.
     stem: String,
     ext: &'static str,
-    bytes: Vec<u8>,
+    pieces: Vec<Vec<u8>>,
+}
+
+impl Encoded {
+    fn size(&self) -> u64 {
+        self.pieces.iter().map(|p| p.len() as u64).sum()
+    }
 }
 
 pub fn export(
@@ -95,8 +105,14 @@ pub fn export(
     let mut parts_total = 0usize;
     for (display, images) in &chosen {
         let paths = verify(m, cache, lock, images)?;
-        let size = m.displays[*display].size;
-        let encoded = encode_all(&paths, size, opts.email)?;
+        let layout = m.layout(display);
+        let screens = m.screens(display);
+        let jobs: Vec<(PathBuf, Anchor)> = paths
+            .into_iter()
+            .zip(images.iter())
+            .map(|(p, img)| (p, m.anchor(display, img)))
+            .collect();
+        let encoded = imaging::par_map(&jobs, |(p, a)| encode(p, &layout, *a, opts.email))?;
 
         let names = name_all(&encoded, opts.names, &mut seq);
         let base = if chosen.len() > 1 {
@@ -120,8 +136,16 @@ pub fn export(
             fs::create_dir_all(&dir)?;
             let mut bytes = 0u64;
             for &i in part {
-                fs::write(dir.join(&names[i]), &encoded[i].bytes)?;
-                bytes += encoded[i].bytes.len() as u64;
+                for (screen, piece) in screens.iter().zip(&encoded[i].pieces) {
+                    let at = if screens.len() > 1 {
+                        dir.join(screen)
+                    } else {
+                        dir.clone()
+                    };
+                    fs::create_dir_all(&at)?;
+                    fs::write(at.join(&names[i]), piece)?;
+                }
+                bytes += encoded[i].size();
             }
             total += bytes;
             let mail = if opts.email {
@@ -149,102 +173,49 @@ pub fn export(
     Ok(())
 }
 
-/// Re-encode every image, on all CPU cores.
-// R101: `thread::scope` lets threads borrow `paths` from this stack frame.
-// Normal `thread::spawn` can't, because the thread might outlive the data;
-// a scope guarantees every thread is joined before it returns.
-fn encode_all(paths: &[PathBuf], screen: Size, email: bool) -> Result<Vec<Encoded>> {
-    let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
-    let chunk = paths.len().div_ceil(workers).max(1);
-    std::thread::scope(|s| {
-        let handles: Vec<_> = paths
-            .chunks(chunk)
-            .map(|chunk| {
-                s.spawn(move || {
-                    chunk
-                        .iter()
-                        .map(|p| encode(p, screen, email))
-                        .collect::<Result<Vec<_>>>()
-                })
-            })
-            .collect();
-        let mut out = Vec::with_capacity(paths.len());
-        for h in handles {
-            // `join` returns Err only if the thread panicked.
-            out.extend(h.join().expect("encoder thread panicked")?);
-        }
-        Ok(out)
-    })
-}
-
-fn encode(path: &Path, screen: Size, email: bool) -> Result<Encoded> {
-    let reader = ImageReader::open(path)?.with_guessed_format()?;
-    let format = reader.format();
-    let img = reader
-        .decode()
-        .with_context(|| format!("decoding {}", path.display()))?;
+/// Decode, cut if needed, and re-encode one image.
+fn encode(path: &Path, layout: &Layout, anchor: Anchor, email: bool) -> Result<Encoded> {
+    let (img, format) = decode(path)?;
     let stem = path
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_default();
-
-    if email {
-        let img = shrink_to_cover(img, screen);
-        let mut bytes = jpeg(&img, EMAIL_QUALITIES[0])?;
-        // Rare: one image too big for a whole email. Trade quality for size.
-        for &q in &EMAIL_QUALITIES[1..] {
-            if (bytes.len() as u64) <= EMAIL_BUDGET {
-                break;
-            }
-            bytes = jpeg(&img, q)?;
-        }
-        return Ok(Encoded {
-            stem,
-            ext: "jpg",
-            bytes,
-        });
-    }
-
-    // Keep the kind: JPEG stays JPEG, everything else becomes lossless PNG.
-    if format == Some(ImageFormat::Jpeg) {
-        Ok(Encoded {
-            stem,
-            ext: "jpg",
-            bytes: jpeg(&img, JPEG_QUALITY)?,
-        })
+    let cut = needs_cut(layout, anchor);
+    let parts = if cut {
+        pieces(&img, layout, anchor)
     } else {
-        let mut bytes = Vec::new();
-        // The default is fast but weak: a 1.5 MB PNG came out at 6.9 MB.
-        let encoder =
-            PngEncoder::new_with_quality(&mut bytes, CompressionType::Best, PngFilter::Adaptive);
-        img.write_with_encoder(encoder)?;
-        Ok(Encoded {
-            stem,
-            ext: "png",
-            bytes,
-        })
-    }
-}
+        vec![(img, layout.canvas)]
+    };
 
-/// Scale down to the smallest size that still covers the screen. Anything
-/// bigger is bytes the screen can't show.
-fn shrink_to_cover(img: DynamicImage, screen: Size) -> DynamicImage {
-    let (w, h) = (f64::from(img.width()), f64::from(img.height()));
-    let scale = (f64::from(screen.w) / w).max(f64::from(screen.h) / h);
-    if scale >= 1.0 {
-        return img;
+    let mut ext = "jpg";
+    let mut out = Vec::new();
+    for (piece, screen) in parts {
+        if email {
+            let piece = if cut {
+                shrink_to_screen(piece, screen)
+            } else {
+                shrink_to_cover(piece, screen)
+            };
+            let mut bytes = jpeg(&piece, EMAIL_QUALITIES[0])?;
+            // Rare: one image too big for a whole email. Trade quality for size.
+            for &q in &EMAIL_QUALITIES[1..] {
+                if (bytes.len() as u64) <= EMAIL_BUDGET {
+                    break;
+                }
+                bytes = jpeg(&piece, q)?;
+            }
+            out.push(bytes);
+        } else {
+            let (e, bytes) = encode_like(&piece, format, JPEG_QUALITY, true)?;
+            ext = e;
+            out.push(bytes);
+        }
     }
-    let nw = (w * scale).ceil() as u32;
-    let nh = (h * scale).ceil() as u32;
-    img.resize_exact(nw, nh, FilterType::Lanczos3)
-}
-
-fn jpeg(img: &DynamicImage, quality: u8) -> Result<Vec<u8>> {
-    let mut buf = Cursor::new(Vec::new());
-    // JPEG has no alpha; `to_rgb8` drops it.
-    img.to_rgb8()
-        .write_with_encoder(JpegEncoder::new_with_quality(&mut buf, quality))?;
-    Ok(buf.into_inner())
+    Ok(Encoded {
+        stem,
+        ext,
+        pieces: out,
+    })
 }
 
 fn name_all(encoded: &[Encoded], naming: Naming, seq: &mut Seq) -> Vec<String> {
@@ -271,10 +242,10 @@ fn name_all(encoded: &[Encoded], naming: Naming, seq: &mut Seq) -> Vec<String> {
 /// the fewest parts possible.
 fn pack(encoded: &[Encoded]) -> Vec<Vec<usize>> {
     let mut order: Vec<usize> = (0..encoded.len()).collect();
-    order.sort_by_key(|&i| std::cmp::Reverse(encoded[i].bytes.len()));
+    order.sort_by_key(|&i| std::cmp::Reverse(encoded[i].size()));
     let mut parts: Vec<(u64, Vec<usize>)> = Vec::new();
     for i in order {
-        let size = encoded[i].bytes.len() as u64;
+        let size = encoded[i].size();
         match parts
             .iter_mut()
             .find(|(used, _)| used + size <= EMAIL_BUDGET)
@@ -326,7 +297,7 @@ mod tests {
         Encoded {
             stem: String::new(),
             ext: "jpg",
-            bytes: vec![0; n],
+            pieces: vec![vec![0; n]],
         }
     }
 
@@ -344,8 +315,8 @@ mod tests {
         // 16 MB of files, ~10.8 MB per part: 2 parts, every file placed once.
         assert_eq!(parts.len(), 2);
         for part in &parts {
-            let used: usize = part.iter().map(|&i| files[i].bytes.len()).sum();
-            assert!(used as u64 <= EMAIL_BUDGET);
+            let used: u64 = part.iter().map(|&i| files[i].size()).sum();
+            assert!(used <= EMAIL_BUDGET);
         }
         let mut all: Vec<usize> = parts.concat();
         all.sort();
@@ -353,16 +324,5 @@ mod tests {
         // 6+5+4+3+2+1 = 21 MB can't go in 2: one side would be over budget.
         let hard: Vec<Encoded> = [6, 5, 4, 3, 2, 1].iter().map(|&n| enc(n * mb)).collect();
         assert_eq!(pack(&hard).len(), 3);
-    }
-
-    #[test]
-    fn shrinks_only_to_cover() {
-        let img = DynamicImage::new_rgb8(5120, 2880);
-        let out = shrink_to_cover(img, Size { w: 3440, h: 1440 });
-        // Width decides: 3440 wide, height still covers 1440.
-        assert_eq!(out.width(), 3440);
-        assert!(out.height() >= 1440);
-        let small = shrink_to_cover(DynamicImage::new_rgb8(800, 600), Size { w: 3440, h: 1440 });
-        assert_eq!(small.width(), 800);
     }
 }

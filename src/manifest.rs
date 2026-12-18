@@ -8,35 +8,160 @@ use std::str::FromStr;
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
+use crate::crop::{Anchor, Layout};
+
 // R101: `#[derive(...)]` asks the compiler to write boilerplate for us.
 // `Deserialize` comes from serde: it generates the TOML -> struct parser.
 // `Debug` lets you print the value with `{:?}`.
+// R101: `try_from` = parse the file into `RawManifest` (exactly what's
+// written), then convert with `TryFrom`, which also validates. Code that
+// uses a Manifest never sees the raw, unchecked form.
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "RawManifest")]
 pub struct Manifest {
-    // R101: `#[serde(default)]` means "missing in the file? use an empty map".
-    #[serde(default)]
     pub sources: BTreeMap<String, Source>,
-    #[serde(default)]
     pub displays: BTreeMap<String, Display>,
-    #[serde(default)]
+    /// set -> display -> images, in order.
     pub sets: BTreeMap<String, BTreeMap<String, Vec<ImageRef>>>,
-    #[serde(default)]
+    /// Crop anchors, from `[crops]`: (display, image). Metadata about an
+    /// image, so they outlive its membership in any set.
+    pub anchors: BTreeMap<(String, ImageRef), Anchor>,
     pub export: ExportOptions,
-    #[serde(default)]
     pub apply: ApplyOptions,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawManifest {
+    // R101: `#[serde(default)]` means "missing in the file? use an empty map".
+    #[serde(default)]
+    sources: BTreeMap<String, Source>,
+    #[serde(default)]
+    displays: BTreeMap<String, Display>,
+    #[serde(default)]
+    sets: BTreeMap<String, BTreeMap<String, Vec<RawEntry>>>,
+    #[serde(default)]
+    export: ExportOptions,
+    #[serde(default)]
+    apply: ApplyOptions,
+    /// `[crops."src:path"]` then `display = [x, y]`.
+    #[serde(default)]
+    crops: BTreeMap<ImageRef, BTreeMap<String, [f64; 2]>>,
+}
+
+/// A set entry: `"src:path"`. Also read: `{ image = "src:path", anchor = [x, y] }`,
+/// an older way to store a crop (moved to `[crops]` on the next edit).
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RawEntry {
+    Plain(ImageRef),
+    Full(EntryFull),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EntryFull {
+    image: ImageRef,
+    anchor: Option<[f64; 2]>,
+}
+
+impl TryFrom<RawManifest> for Manifest {
+    type Error = anyhow::Error;
+
+    fn try_from(raw: RawManifest) -> Result<Self> {
+        let mut displays = raw.displays;
+        // A span's size is its screens side by side, plus the gaps.
+        let spans: Vec<(String, Vec<String>, u32)> = displays
+            .iter()
+            .filter(|(_, d)| !d.span.is_empty())
+            .map(|(n, d)| (n.clone(), d.span.clone(), d.gap))
+            .collect();
+        for (name, members, gap) in spans {
+            let mut sizes = Vec::new();
+            for m in &members {
+                match displays.get(m) {
+                    None => bail!("span {name:?} uses unknown display {m:?}"),
+                    Some(d) if !d.span.is_empty() => {
+                        bail!("span {name:?} can't contain span {m:?}")
+                    }
+                    Some(d) => sizes.push(d.size),
+                }
+            }
+            if members.len() < 2 {
+                bail!("span {name:?} needs at least two displays");
+            }
+            let size = Layout::row(&sizes, gap).canvas;
+            displays.get_mut(&name).expect("listed above").size = size;
+        }
+
+        let mut sets = BTreeMap::new();
+        let mut anchors = BTreeMap::new();
+        let check = |img: &ImageRef, x: f64, y: f64| {
+            if (0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&y) {
+                Ok(Anchor { x, y })
+            } else {
+                bail!("crop for {img} must be between 0 and 1")
+            }
+        };
+        for (img, by_display) in raw.crops {
+            for (display, [x, y]) in by_display {
+                if !displays.contains_key(&display) {
+                    bail!("crop for {img} uses unknown display {display:?}");
+                }
+                anchors.insert((display, img.clone()), check(&img, x, y)?);
+            }
+        }
+        for (key, by_display) in raw.sets {
+            let mut out = BTreeMap::new();
+            for (display, entries) in by_display {
+                let mut images = Vec::new();
+                for e in entries {
+                    match e {
+                        RawEntry::Plain(img) => images.push(img),
+                        RawEntry::Full(f) => {
+                            if let Some([x, y]) = f.anchor {
+                                // `[crops]` wins over the older inline form.
+                                anchors
+                                    .entry((display.clone(), f.image.clone()))
+                                    .or_insert(check(&f.image, x, y)?);
+                            }
+                            images.push(f.image);
+                        }
+                    }
+                }
+                out.insert(display, images);
+            }
+            sets.insert(key, out);
+        }
+
+        let m = Manifest {
+            sources: raw.sources,
+            displays,
+            sets,
+            anchors,
+            export: raw.export,
+            apply: raw.apply,
+        };
+        m.validate()?;
+        Ok(m)
+    }
+}
+
 /// A screen: `main = "3440x1440"`, or `main = { size = "3440x1440", output = "DP-2" }`.
+/// Or a span of screens showing one image: `desk = { span = ["left", "right"], gap = 40 }`.
 // R101: `#[serde(from = ...)]` parses into a helper type first, then converts
 // with `From`. Callers only ever see the one tidy struct.
 #[derive(Debug, Clone, Deserialize)]
-#[serde(from = "DisplayDef")]
+#[serde(try_from = "DisplayDef")]
 pub struct Display {
     pub size: Size,
     /// Output (connector) name like `DP-2`, for `wpal apply`. Optional: without
     /// it, the screen is found by size.
     pub output: Option<String>,
+    /// For a span: the displays it covers, left to right. Empty otherwise.
+    pub span: Vec<String>,
+    /// For a span: pixels hidden behind the bezels between screens.
+    pub gap: u32,
 }
 
 #[derive(Deserialize)]
@@ -49,19 +174,52 @@ enum DisplayDef {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DisplayFull {
-    size: Size,
+    size: Option<Size>,
     output: Option<String>,
+    span: Option<Vec<String>>,
+    gap: Option<u32>,
 }
 
-impl From<DisplayDef> for Display {
-    fn from(d: DisplayDef) -> Self {
-        match d {
-            DisplayDef::Short(size) => Display { size, output: None },
-            DisplayDef::Full(f) => Display {
-                size: f.size,
-                output: f.output,
+// R101: `TryFrom` is `From` that can fail. serde calls it for us
+// (`#[serde(try_from)]` above) and turns the error into a parse error.
+impl TryFrom<DisplayDef> for Display {
+    type Error = anyhow::Error;
+
+    fn try_from(d: DisplayDef) -> Result<Self> {
+        Ok(match d {
+            DisplayDef::Short(size) => Display {
+                size,
+                output: None,
+                span: Vec::new(),
+                gap: 0,
             },
-        }
+            DisplayDef::Full(f) => match (f.size, f.span) {
+                (Some(size), None) => {
+                    if f.gap.is_some() {
+                        bail!("`gap` only makes sense in a span");
+                    }
+                    Display {
+                        size,
+                        output: f.output,
+                        span: Vec::new(),
+                        gap: 0,
+                    }
+                }
+                (None, Some(span)) => {
+                    if f.output.is_some() {
+                        bail!("a span has no `output`; set it on each display it covers");
+                    }
+                    Display {
+                        size: Size { w: 0, h: 0 }, // filled in once all displays are read
+                        output: None,
+                        span,
+                        gap: f.gap.unwrap_or(0),
+                    }
+                }
+                (Some(_), Some(_)) => bail!("a display has either `size` or `span`, not both"),
+                (None, None) => bail!("a display needs `size` (or `span`)"),
+            },
+        })
     }
 }
 
@@ -309,17 +467,20 @@ impl Manifest {
     }
 
     pub fn parse(text: &str) -> Result<Self> {
-        let m: Manifest = toml::from_str(text)?;
-        m.validate()?;
-        Ok(m)
+        // Validation happens inside, in `TryFrom<RawManifest>`.
+        Ok(toml::from_str(text)?)
     }
 
     /// Check cross-references serde can't: sets naming unknown displays/sources.
     fn validate(&self) -> Result<()> {
         for (key, displays) in &self.sets {
             for (display, images) in displays {
-                if !self.displays.contains_key(display) {
+                let Some(d) = self.displays.get(display) else {
                     bail!("set {key:?} uses unknown display {display:?}");
+                };
+                // A screen can't show a span's slice and its own image at once.
+                if let Some(m) = d.span.iter().find(|m| displays.contains_key(*m)) {
+                    bail!("set {key:?} uses both span {display:?} and its display {m:?}");
                 }
                 for img in images {
                     if !self.sources.contains_key(&img.source) {
@@ -329,6 +490,37 @@ impl Manifest {
             }
         }
         Ok(())
+    }
+
+    /// How a display's screens sit on its canvas (one screen, or a span).
+    pub fn layout(&self, display: &str) -> Layout {
+        let d = &self.displays[display];
+        if d.span.is_empty() {
+            Layout::single(d.size)
+        } else {
+            let sizes: Vec<Size> = d.span.iter().map(|m| self.displays[m].size).collect();
+            Layout::row(&sizes, d.gap)
+        }
+    }
+
+    /// The real screens a display covers: itself, or a span's members.
+    pub fn screens<'a>(&'a self, display: &'a str) -> Vec<&'a str> {
+        let span = &self.displays[display].span;
+        if span.is_empty() {
+            vec![display]
+        } else {
+            span.iter().map(String::as_str).collect()
+        }
+    }
+
+    /// The crop anchor for an image on a display (center if unset).
+    pub fn anchor(&self, display: &str, img: &ImageRef) -> Anchor {
+        // R101: a tuple key means building an owned tuple to look up. Fine
+        // for a small map; a big one might use a nested map instead.
+        self.anchors
+            .get(&(display.to_string(), img.clone()))
+            .copied()
+            .unwrap_or_default()
     }
 
     /// Find a set by its name (tags optional), case-insensitive.
@@ -399,6 +591,52 @@ mod tests {
         assert_eq!(m.displays["main"].size, Size { w: 3440, h: 1440 });
         assert_eq!(m.displays["tv"].output.as_deref(), Some("HDMI-A-2"));
         assert!(Manifest::parse("[displays]\nx = { size = \"1x1\", outptu = \"a\" }").is_err());
+    }
+
+    #[test]
+    fn spans_and_anchors() {
+        let m = Manifest::parse(
+            r#"
+[sources]
+s = { dir = "/x" }
+[displays]
+left = "1920x1200"
+right = "1920x1200"
+desk = { span = ["left", "right"], gap = 40 }
+[sets.A]
+desk = ["s:a.png", "s:b.png", { image = "s:c.png", anchor = [1, 1] }]
+[crops."s:a.png"]
+desk = [0.25, 0]
+"#,
+        )
+        .unwrap();
+        assert_eq!(m.displays["desk"].size, Size { w: 3880, h: 1200 });
+        let a: ImageRef = "s:a.png".parse().unwrap();
+        let b: ImageRef = "s:b.png".parse().unwrap();
+        let c: ImageRef = "s:c.png".parse().unwrap();
+        assert_eq!(m.anchor("desk", &a), Anchor { x: 0.25, y: 0.0 });
+        assert!(m.anchor("desk", &b).is_center());
+        assert!(m.anchor("left", &a).is_center());
+        assert_eq!(m.anchor("desk", &c), Anchor { x: 1.0, y: 1.0 }); // older form
+        assert_eq!(m.sets["A"]["desk"].len(), 3);
+    }
+
+    #[test]
+    fn span_mistakes_are_errors() {
+        let base = "[sources]\ns = { dir = \"/x\" }\n[displays]\nl = \"1x1\"\nr = \"1x1\"\n";
+        let bad = [
+            "d = { span = [\"l\", \"nope\"] }",
+            "d = { span = [\"l\"] }",
+            "d = { span = [\"l\", \"r\"], output = \"DP-1\" }",
+            "d = { size = \"1x1\", span = [\"l\", \"r\"] }",
+            "d = { span = [\"l\", \"r\"] }\n[sets.A]\nd = [\"s:a\"]\nl = [\"s:b\"]",
+            "d = { span = [\"l\", \"r\"] }\n[sets.A]\nd = [{ image = \"s:a\", anchor = [2, 0] }]",
+            "d = { span = [\"l\", \"r\"] }\n[crops.\"s:a\"]\nd = [0.5, 1.5]",
+            "d = { span = [\"l\", \"r\"] }\n[crops.\"s:a\"]\nnope = [0.5, 0.5]",
+        ];
+        for b in bad {
+            assert!(Manifest::parse(&format!("{base}{b}")).is_err(), "{b}");
+        }
     }
 
     #[test]

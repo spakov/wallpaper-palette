@@ -1,4 +1,5 @@
-# wallpaper-palette manifest. `wpal sync` fetches; `wpal export <set>` applies.
+# wallpaper-palette manifest. `wpal sync` fetches, `wpal apply <set>` sets
+# your wallpaper, `wpal export <set> <folder>` makes copies to share.
 
 # Where images come from. Refer to an image as "source:path/in/source.png".
 [sources]
@@ -14,15 +15,29 @@ misc = { urls = ["https://raw.githubusercontent.com/NotAShelf/wallpkgs/main/wall
 [displays]
 main = "3440x1440"
 tv = { size = "3840x2160", output = "HDMI-A-2" }
+# Two monitors showing one image: a span, left to right. `gap` is the pixels
+# hidden by the bezels, so lines crossing them stay straight. Sets use either
+# the span or its screens, not both.
+work-left = "1920x1200"
+work-right = "1920x1200"
+work = { span = ["work-left", "work-right"], gap = 80 }
 
 # Sets: "Name #tag #tag", then images per display.
 [sets."Catppuccin Mocha #work #dark"]
 main = ["wallpkgs:wallpapers/catppuccin/catppuccin-astronaut.png"]
 tv = ["wallpkgs:wallpapers/catppuccin/catppuccin-beach.jpg"]
 
+[sets."Nord Wide #work"]
+work = ["wallpkgs:wallpapers/nord/nord-city.png"]
+
 [sets."Nord #dark"]
 main = ["wallpkgs:wallpapers/nord/nord-space-forest.png", "wallpkgs:wallpapers/nord/nord-city.png"]
 tv = ["misc:dracula-ghost.png"]
+
+# Crops: keep a part other than the center, per image and display. [x, y]
+# from 0 (top/left) to 1 (bottom/right). Easiest: `c` in `wpal browse`.
+[crops."wallpkgs:wallpapers/catppuccin/catppuccin-beach.jpg"]
+tv = [0.5, 0.3]
 
 # `wpal apply`: slideshow timing and order ("random" or "set").
 # [apply]

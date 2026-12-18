@@ -14,9 +14,11 @@ macro_rules! say {
 // R101: `mod x;` pulls in src/x.rs. Each file is a module with its own namespace.
 mod applied;
 mod browse;
+mod crop;
 mod edit;
 mod export;
 mod fit;
+mod imaging;
 mod kde;
 mod lock;
 mod manifest;

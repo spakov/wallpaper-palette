@@ -25,6 +25,7 @@ pub struct Saved {
     pub source: Option<String>,
     pub filter: String,
     pub used_only: bool,
+    pub overlay: bool,
 }
 
 /// Where the state for this config lives. Keyed by the config's real path,

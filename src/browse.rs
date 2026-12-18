@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use image::imageops::FilterType;
+use image::{DynamicImage, Rgba};
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::layout::{Constraint, Layout, Rect, Size};
 use ratatui::style::{Color, Modifier, Style, Stylize};
@@ -27,6 +28,7 @@ use ratatui_image::protocol::Protocol;
 use ratatui_image::{Image, Resize};
 use toml_edit::DocumentMut;
 
+use crate::crop::{self, Anchor};
 use crate::edit;
 use crate::fit::{Fit, Level};
 use crate::manifest::{ImageRef, Manifest};
@@ -127,13 +129,21 @@ pub fn run(config: &Path, cache: &Cache, color: bool) -> Result<bool> {
 // ---------------------------------------------------------------------------
 // Preview worker: one background thread, talking over two channels.
 
-/// (image id, columns, rows): a thumbnail is specific to its size on screen.
-type Key = (String, u16, u16);
+/// A thumbnail is specific to its image, its size on screen, and the crop
+/// frame drawn on it (display, anchor in thousandths).
+#[derive(Clone, PartialEq)]
+struct Key {
+    id: String,
+    cols: u16,
+    rows: u16,
+    frame: Option<(String, i32, i32)>,
+}
 
 struct Request {
     key: Key,
     load: Load,
     area: Size,
+    frame: Option<(crop::Layout, Anchor)>,
 }
 
 struct Response {
@@ -154,13 +164,16 @@ fn spawn_worker(picker: Picker) -> (Sender<Request>, Receiver<Response>) {
     let (req_tx, req_rx) = mpsc::channel::<Request>();
     let (res_tx, res_rx) = mpsc::channel::<Response>();
     thread::spawn(move || {
+        // The last image decoded and shrunk, so moving a crop frame only
+        // redraws the frame instead of decoding the file again.
+        let mut last: Option<Decoded> = None;
         // `recv` blocks until a request arrives, and errors when the UI quits.
         while let Ok(mut req) = req_rx.recv() {
             // Skip requests that piled up while we were busy: only the newest matters.
             while let Ok(newer) = req_rx.try_recv() {
                 req = newer;
             }
-            let result = render(&picker, &req).map_err(|e| format!("{e:#}"));
+            let result = render(&picker, &req, &mut last).map_err(|e| format!("{e:#}"));
             if res_tx
                 .send(Response {
                     key: req.key,
@@ -175,21 +188,84 @@ fn spawn_worker(picker: Picker) -> (Sender<Request>, Receiver<Response>) {
     (req_tx, res_rx)
 }
 
-fn render(picker: &Picker, req: &Request) -> Result<Thumb> {
-    let bytes = req.load.read()?;
-    let img = image::load_from_memory(&bytes).context("can't decode this format")?;
-    let dims = (img.width(), img.height());
-    // Downscale with a smooth filter first; the widget's own resize is nearest-neighbor.
-    let font = picker.font_size();
-    let px_w = u32::from(req.area.width) * u32::from(font.width);
-    let px_h = u32::from(req.area.height) * u32::from(font.height);
-    let img = if img.width() > px_w || img.height() > px_h {
-        img.resize(px_w, px_h, FilterType::Triangle)
-    } else {
-        img
+/// An image decoded and shrunk for one preview size.
+struct Decoded {
+    id: String,
+    area: Size,
+    dims: (u32, u32),
+    small: DynamicImage,
+}
+
+fn render(picker: &Picker, req: &Request, last: &mut Option<Decoded>) -> Result<Thumb> {
+    let reuse = last
+        .as_ref()
+        .is_some_and(|d| d.id == req.key.id && d.area == req.area);
+    if !reuse {
+        let bytes = req.load.read()?;
+        let img = image::load_from_memory(&bytes).context("can't decode this format")?;
+        let dims = (img.width(), img.height());
+        // Downscale with a smooth filter first; the widget's own resize is nearest-neighbor.
+        let font = picker.font_size();
+        let px_w = u32::from(req.area.width) * u32::from(font.width);
+        let px_h = u32::from(req.area.height) * u32::from(font.height);
+        let small = if img.width() > px_w || img.height() > px_h {
+            img.resize(px_w, px_h, FilterType::Triangle)
+        } else {
+            img
+        };
+        *last = Some(Decoded {
+            id: req.key.id.clone(),
+            area: req.area,
+            dims,
+            small,
+        });
+    }
+    let d = last.as_ref().expect("set above");
+    let img = match &req.frame {
+        Some((layout, anchor)) => draw_frame(&d.small, layout, *anchor),
+        None => d.small.clone(),
     };
     let protocol = picker.new_protocol(img, req.area, Resize::Fit(None))?;
-    Ok(Thumb { protocol, dims })
+    Ok(Thumb {
+        protocol,
+        dims: d.dims,
+    })
+}
+
+/// A span can always be cut; one screen only if the image's shape differs.
+fn needs_cut_possible(axes: (bool, bool), layout: &crop::Layout) -> bool {
+    layout.screens.len() > 1 || axes.0 || axes.1
+}
+
+/// Show what a crop keeps: everything else dimmed, each screen outlined.
+/// Drawn into the pixels, because sixel images cover any text drawn on top.
+fn draw_frame(img: &DynamicImage, layout: &crop::Layout, anchor: Anchor) -> DynamicImage {
+    let mut px = img.to_rgba8();
+    let (w, h) = px.dimensions();
+    let keep = crop::regions(w, h, layout, anchor);
+    let inside = |x: u32, y: u32| {
+        keep.iter()
+            .any(|r| x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h)
+    };
+    let edge = |x: u32, y: u32| {
+        keep.iter().any(|r| {
+            let (x1, y1) = (r.x + r.w - 1, r.y + r.h - 1);
+            let on_x = (x == r.x || x == x1) && (r.y..=y1).contains(&y);
+            let on_y = (y == r.y || y == y1) && (r.x..=x1).contains(&x);
+            on_x || on_y
+        })
+    };
+    for (x, y, p) in px.enumerate_pixels_mut() {
+        if edge(x, y) {
+            *p = Rgba([255, 255, 255, 255]);
+        } else if !inside(x, y) {
+            // R101: `map` on a fixed-size array returns a new array.
+            let [r, g, b, a] = p.0;
+            let [r, g, b] = [r, g, b].map(|c| (u16::from(c) * 3 / 10) as u8);
+            *p = Rgba([r, g, b, a]);
+        }
+    }
+    DynamicImage::ImageRgba8(px)
 }
 
 // ---------------------------------------------------------------------------
@@ -211,6 +287,8 @@ enum Mode {
     NewSet,
     Rename,
     ConfirmDelete,
+    /// Moving the selected image's crop frame.
+    Crop,
 }
 
 struct Areas {
@@ -262,6 +340,8 @@ struct App<'a> {
     filter: String,
     source: Option<String>,
     used_only: bool,
+    /// Show the crop frame on every image, not just cropped ones.
+    overlay: bool,
     /// The sets panel: an overlay where j/k pick the current set.
     sets_open: bool,
     help_open: bool,
@@ -274,6 +354,8 @@ struct App<'a> {
     thumbs: VecDeque<(Key, Thumb)>,
     failed: Option<(Key, String)>,
     requested: Option<Key>,
+    /// The anchor being adjusted in crop mode, not yet saved.
+    crop: Anchor,
     tx: Sender<Request>,
     rx: Receiver<Response>,
     t: Theme,
@@ -301,6 +383,7 @@ impl<'a> App<'a> {
             filter: String::new(),
             source: None,
             used_only: false,
+            overlay: false,
             sets_open: false,
             help_open: false,
             set: 0,
@@ -312,6 +395,7 @@ impl<'a> App<'a> {
             thumbs: VecDeque::new(),
             failed: None,
             requested: None,
+            crop: Anchor::CENTER,
             tx,
             rx,
             t,
@@ -426,6 +510,7 @@ impl<'a> App<'a> {
             .filter(|src| self.m.sources.contains_key(src));
         self.filter = s.filter.clone();
         self.used_only = s.used_only;
+        self.overlay = s.overlay;
         self.refresh_view();
         if let Some(id) = &s.selected
             && let Some(pos) = self.view.iter().position(|&i| self.items[i].id == *id)
@@ -445,6 +530,7 @@ impl<'a> App<'a> {
             source: self.source.clone(),
             filter: self.filter.clone(),
             used_only: self.used_only,
+            overlay: self.overlay,
         }
     }
 
@@ -548,9 +634,38 @@ impl<'a> App<'a> {
 
     // --- previews ---
 
+    /// The crop frame to draw on the selected image, if any: while adjusting
+    /// it, in overlay mode, or when this image gets cut (a crop, or a span).
+    fn frame(&self) -> Option<(String, crop::Layout, Anchor)> {
+        let item = self.selected()?;
+        let display = self.display_name()?;
+        let layout = self.m.layout(display);
+        let anchor = if self.mode == Mode::Crop {
+            self.crop
+        } else {
+            self.m.anchor(display, &item.img)
+        };
+        let show =
+            self.mode == Mode::Crop || self.overlay || crate::imaging::needs_cut(&layout, anchor);
+        show.then(|| (display.clone(), layout, anchor))
+    }
+
+    fn preview_key(&self, area: Rect) -> Option<Key> {
+        let item = self.selected()?;
+        let milli = |v: f64| (v * 1000.0).round() as i32;
+        Some(Key {
+            id: item.id.clone(),
+            cols: area.width,
+            rows: area.height,
+            frame: self.frame().map(|(d, _, a)| (d, milli(a.x), milli(a.y))),
+        })
+    }
+
     fn request_preview(&mut self, image_area: Rect) {
+        let Some(key) = self.preview_key(image_area) else {
+            return;
+        };
         let Some(item) = self.selected() else { return };
-        let key: Key = (item.id.clone(), image_area.width, image_area.height);
         let cached = self.thumbs.iter().any(|(k, _)| *k == key);
         let failed = self.failed.as_ref().is_some_and(|(k, _)| *k == key);
         if cached || failed || self.requested.as_ref() == Some(&key) || image_area.area() == 0 {
@@ -561,10 +676,12 @@ impl<'a> App<'a> {
             .loader(&item.img, &self.m.sources[&item.img.source]);
         let area = Size::new(image_area.width, image_area.height);
         // If the worker is gone, there's nothing useful to do but not preview.
+        let frame = self.frame().map(|(_, l, a)| (l, a));
         let _ = self.tx.send(Request {
             key: key.clone(),
             load,
             area,
+            frame,
         });
         self.requested = Some(key);
     }
@@ -634,7 +751,115 @@ impl<'a> App<'a> {
                 self.text_key(k);
                 true
             }
+            Mode::Crop => {
+                self.crop_key(k);
+                true
+            }
         }
+    }
+
+    fn start_crop(&mut self) {
+        let (Some(item), Some(display)) = (self.selected(), self.display_name()) else {
+            return;
+        };
+        let layout = self.m.layout(display);
+        let anchor = self.m.anchor(display, &item.img);
+        if !needs_cut_possible(self.crop_axes(), &layout) {
+            self.status = "fits exactly: nothing to crop".into();
+            return;
+        }
+        // R101: `item` borrows from `self`, so `self` can't change while
+        // `item` is in use. Compute into locals first, then assign: the
+        // borrow ends at its last use (above), so these writes are fine.
+        let (sideways, updown) = self.crop_axes();
+        self.crop = Anchor {
+            x: if sideways { anchor.x } else { 0.5 },
+            y: if updown { anchor.y } else { 0.5 },
+        };
+        self.mode = Mode::Crop;
+    }
+
+    /// Which ways the selected image's crop can move: (sideways, up/down).
+    /// Both, until its preview has loaded and we know its size.
+    fn crop_axes(&self) -> (bool, bool) {
+        let (Some(item), Some(display)) = (self.selected(), self.display_name()) else {
+            return (true, true);
+        };
+        self.thumbs
+            .iter()
+            .find(|(k, _)| k.id == item.id)
+            .map_or((true, true), |(_, t)| {
+                crop::slack(t.dims.0, t.dims.1, &self.m.layout(display))
+            })
+    }
+
+    fn crop_key(&mut self, k: KeyEvent) {
+        // Small steps on hjkl and arrows; big ones on HJKL and shift+arrows.
+        let far = k.modifiers.contains(KeyModifiers::SHIFT);
+        let (dx, dy) = match k.code {
+            KeyCode::Char('h') | KeyCode::Left => (-1.0, 0.0),
+            KeyCode::Char('l') | KeyCode::Right => (1.0, 0.0),
+            KeyCode::Char('k') | KeyCode::Up => (0.0, -1.0),
+            KeyCode::Char('j') | KeyCode::Down => (0.0, 1.0),
+            KeyCode::Char('H') => (-5.0, 0.0),
+            KeyCode::Char('L') => (5.0, 0.0),
+            KeyCode::Char('K') => (0.0, -5.0),
+            KeyCode::Char('J') => (0.0, 5.0),
+            KeyCode::Char('0') => {
+                self.crop = Anchor::CENTER;
+                return;
+            }
+            // Every way out keeps the crop: like adding to a set, it's saved
+            // as you go. `0` is the way back to the center.
+            KeyCode::Enter | KeyCode::Esc | KeyCode::Char(' ' | 'c' | 'q') => {
+                return self.save_crop();
+            }
+            _ => return,
+        };
+        // An axis with nothing to crop stays centered.
+        let (sideways, updown) = self.crop_axes();
+        let (dx, dy) = (
+            if sideways { dx } else { 0.0 },
+            if updown { dy } else { 0.0 },
+        );
+        if !sideways {
+            self.crop.x = 0.5;
+        }
+        if !updown {
+            self.crop.y = 0.5;
+        }
+        let step = if far && f64::abs(dx) + f64::abs(dy) == 1.0 {
+            0.25
+        } else {
+            0.05
+        };
+        self.crop = self.crop.nudged(dx * step, dy * step);
+    }
+
+    fn save_crop(&mut self) {
+        self.mode = Mode::Normal;
+        let Some(id) = self.selected().map(|i| i.id.clone()) else {
+            return;
+        };
+        let Some(display) = self.display_name().cloned() else {
+            return;
+        };
+        let anchor = self.crop;
+        let img: ImageRef = match id.parse() {
+            Ok(img) => img,
+            Err(_) => return,
+        };
+        if self.m.anchor(&display, &img) == anchor {
+            return; // unchanged: don't touch the file
+        }
+        self.status = match self.apply(|doc| edit::set_anchor(doc, &display, &id, Some(anchor))) {
+            Ok(()) if anchor.is_center() => format!("{id}: centered on {display}"),
+            Ok(()) => format!(
+                "{id}: crop on {display} at {:.2}, {:.2}",
+                anchor.x, anchor.y
+            ),
+            Err(e) => format!("{e:#}"),
+        };
     }
 
     fn text_key(&mut self, k: KeyEvent) {
@@ -747,6 +972,8 @@ impl<'a> App<'a> {
             KeyCode::Char('K') => self.reorder(-1),
             KeyCode::Char('S') => self.sets_open = true,
             KeyCode::Char('s') => self.cycle_source(),
+            KeyCode::Char('c') => self.start_crop(),
+            KeyCode::Char('o') => self.overlay = !self.overlay,
             KeyCode::Char('u') => {
                 self.used_only = !self.used_only;
                 self.refresh_view();
@@ -802,8 +1029,15 @@ impl<'a> App<'a> {
         f.render_widget(center.centered(), a.header);
         f.render_widget(right.right_aligned(), a.header);
         self.draw_list(f, a.list);
+        let cropping = self.mode == Mode::Crop;
+        if cropping {
+            // j/k move the frame now, not the cursor: fade the list to say so.
+            f.buffer_mut().set_style(a.list, self.t.dim);
+        }
         f.render_widget(
-            Block::new().borders(Borders::LEFT).border_style(self.t.dim),
+            Block::new()
+                .borders(Borders::LEFT)
+                .border_style(if cropping { self.t.accent } else { self.t.dim }),
             a.preview,
         );
         self.draw_scrollbar(f, a.list, a.preview);
@@ -862,9 +1096,14 @@ impl<'a> App<'a> {
             ("^d ^u / ^f ^b", "half / full page"),
             ("space", "add/remove in set + display"),
             ("J K", "reorder within set"),
+            (
+                "c",
+                "crop frame: hjkl move (HJKL far), 0 center, space done",
+            ),
             ("[ ]", "previous/next set"),
             ("S", "sets panel"),
             ("n r D", "new / rename+retag / delete set"),
+            ("o", "overlay: crop frame on every image"),
             ("d", "next display"),
             ("s", "cycle source"),
             ("u", "only this set (in order)"),
@@ -991,7 +1230,9 @@ impl<'a> App<'a> {
 
     fn draw_preview(&self, f: &mut Frame, image: Rect, info: Rect) {
         let Some(item) = self.selected() else { return };
-        let key: Key = (item.id.clone(), image.width, image.height);
+        let Some(key) = self.preview_key(image) else {
+            return;
+        };
 
         if let Some((_, thumb)) = self.thumbs.iter().find(|(k, _)| *k == key) {
             // Center the image in its area.
@@ -1079,11 +1320,23 @@ impl<'a> App<'a> {
                 Span::raw(self.set_key().map_or("", String::as_str)),
                 Span::raw("? y/n").style(self.t.bad),
             ]),
+            // Loud on purpose: a mode you can't see is a mode you can't leave.
+            Mode::Crop => Line::from(vec![
+                Span::raw(" CROP ").style(self.t.accent.add_modifier(Modifier::REVERSED | Modifier::BOLD)),
+                Span::raw(format!("  {:.2}, {:.2}", self.crop.x, self.crop.y)),
+                Span::raw(match self.crop_axes() {
+                    (true, false) => "   h l move  H L far  0 center",
+                    (false, true) => "   j k move  J K far  0 center",
+                    _ => "   hjkl move  HJKL far  0 center",
+                })
+                .style(self.t.dim),
+                Span::raw("   esc/space: done (keeps it)").style(self.t.accent),
+            ]),
             Mode::Normal if !self.status.is_empty() => Line::raw(self.status.as_str()),
-            Mode::Normal => {
-                Line::raw("space add/remove  [ ] set  S sets  d display  / filter  ? keys  q quit")
-                    .style(self.t.dim)
-            }
+            Mode::Normal => Line::raw(
+                "space add/remove  c crop  o overlay  [ ] set  S sets  d display  / filter  ? keys  q quit",
+            )
+            .style(self.t.dim),
         }
     }
 }
@@ -1096,4 +1349,26 @@ fn write_atomic(path: &Path, text: &str) -> Result<()> {
     fs::write(&tmp, text).with_context(|| format!("writing {}", tmp.display()))?;
     fs::rename(&tmp, &real).with_context(|| format!("replacing {}", real.display()))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::manifest::Size as Px;
+
+    #[test]
+    fn frame_dims_what_gets_cut() {
+        // 100x50 image on a square screen, anchored left: keep x 0..50.
+        let img = DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            100,
+            50,
+            Rgba([200, 100, 50, 255]),
+        ));
+        let layout = crop::Layout::single(Px { w: 50, h: 50 });
+        let out = draw_frame(&img, &layout, Anchor { x: 0.0, y: 0.5 }).to_rgba8();
+        assert_eq!(out.get_pixel(25, 25).0, [200, 100, 50, 255]); // kept
+        assert_eq!(out.get_pixel(75, 25).0, [60, 30, 15, 255]); // dimmed
+        assert_eq!(out.get_pixel(0, 25).0, [255, 255, 255, 255]); // outline
+        assert_eq!(out.get_pixel(49, 25).0, [255, 255, 255, 255]);
+    }
 }

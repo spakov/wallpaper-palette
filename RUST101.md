@@ -6,7 +6,7 @@ This project doubles as a Rust tour. Every lesson in the code is a comment start
 grep -rn R101 src/
 ```
 
-Read the files in this order: `main.rs` → `manifest.rs` → `lock.rs` → `sources.rs` → `export.rs`. Then for step 2: `edit.rs` → `browse.rs`. Step 3: `applied.rs` → `kde.rs` → `export.rs`.
+Read the files in this order: `main.rs` → `manifest.rs` → `lock.rs` → `sources.rs` → `export.rs`. Then for step 2: `edit.rs` → `browse.rs`. Step 3: `applied.rs` → `kde.rs` → `export.rs`. Crops and spans: `crop.rs` (pure geometry; read its tests first) → `imaging.rs` → `draw_frame` in `browse.rs`.
 
 ## The vibe, in one paragraph
 
@@ -60,6 +60,10 @@ That single rule rules out data races and dangling pointers at compile time. See
 
 **Collecting `Result`s.** `applied::verify` maps each image to a `Result` and then `.collect()`s into `Result<Vec<_>>`. That single line stops at the first error, which replaces a loop with an early return.
 
+**Validating while parsing.** `#[serde(try_from = "RawManifest")]` parses palette.toml into a raw struct that mirrors the file, then converts it with `TryFrom`, where spans get their sizes and anchors get checked. Code that holds a `Manifest` never sees an unchecked one. This is "parse, don't validate": make invalid states unrepresentable after the front door.
+
+**`Sync` and `Send`.** `imaging::par_map` takes any `Fn(&T) -> Result<R> + Sync` and runs it on every core. `Sync` means "safe to use from several threads at once" and `Send` means "safe to hand to another thread". The compiler works out which types have them, so passing something that isn't thread-safe (an `Rc`, say) to `par_map` won't compile.
+
 **Generics and closures.** `App::apply<T>(f: impl FnOnce(&mut DocumentMut) -> Result<T>)` takes *any* edit function. It does the clone/validate/write dance once, and every edit (toggle, new set) reuses it.
 
 **Structs that borrow.** `App<'a>` holds `&'a Path` and `&'a Cache` instead of owning copies. The lifetime says the App can't outlive them.
@@ -78,12 +82,15 @@ That single rule rules out data races and dangling pointers at compile time. See
 
 7. **Read your dependencies' source; it's right there.** In no-color mode, the selected row lost its highlight, but only with `NO_COLOR=1`, not with `--no-color`. Logging the raw output showed the cause: crossterm (a dependency) honors `NO_COLOR` too, by writing color codes with empty parameters (`ESC[;m`), and terminals read that as "reset all attributes". Cargo keeps every dependency's source in `~/.cargo/registry/src/`, so `grep -rn NO_COLOR` found it in a minute, along with the official override (`force_color_output`).
 
+8. **Borrowing `self` through a getter.** In `browse.rs` `start_crop`, `let item = self.selected()` borrows *all* of `self`, not just one item, because the compiler only sees the method's signature (`&self` in, `&Item` out). Assigning `self.crop_axes = …` while `item` was still used later wouldn't compile. The fix was reordering: compute everything into locals, finish using `item`, *then* write to `self`. Borrows end at their last use, not at the end of the block. (And yes, gotcha 2 got me again while testing it.)
+
 ## Exercises (break it on purpose)
 
 1. **Feel exhaustiveness.** Add `Archive(ArchiveSource)` to `enum Source`. Run `cargo build` and fix each place the compiler points to.
 2. **Feel the borrow checker.** In `sync()` in `main.rs`, change `cache.sync(name, src, &mut lock, …)` to pass `lock` without `&mut`. Read the error ("expected `&mut Lock`, found `Lock`"). Then try using `lock` after moving it somewhere.
 3. **Better error message.** Replace `#[serde(untagged)]` on `Source` with a hand-written `Deserialize` that says *"source needs one of: git, dir, urls"*. Look at how `Size` bridges `FromStr`.
 4. **Write a test.** Add one for `escape_glob` in `sources.rs` (`"a[1].png"` → `"a\[1\].png"`).
-5. **Small feature.** Add `wpal sets --json`. You'll need `cargo add serde_json` and `#[derive(Serialize)]`.
+5. **Small feature.** Add `wpal sets --json`. `serde_json` is already a dependency (`kde.rs` uses it); you'll need `#[derive(Serialize)]`.
 6. **TUI feature.** In `browse.rs`, make `x` remove the selected image from *every* set. Start from `edit::toggle` and the `membership` function.
 7. **Concurrency.** Make the preview worker prefetch the *next* image after finishing the current one. Where does the request queue live, and who owns it?
+8. **Pixels.** In `draw_frame` (`browse.rs`), make the outline use a dashed line, or the accent color. Run `cargo test frame` to keep the existing test passing (or update it on purpose).

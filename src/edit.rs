@@ -5,7 +5,9 @@
 //! everything else back byte-for-byte.
 
 use anyhow::{Context, Result, bail};
-use toml_edit::{Array, DocumentMut, Item, Table, value};
+use toml_edit::{Array, DocumentMut, Item, Table, Value, value};
+
+use crate::crop::Anchor;
 
 /// Add `image` to `set`/`display`, or remove it if it's already there.
 /// Returns true if it was added.
@@ -21,7 +23,9 @@ pub fn toggle(doc: &mut DocumentMut, set: &str, display: &str, image: &str) -> R
     // It's its own statement on purpose. Written inside `match (...)`, the
     // iterator's borrow of `arr` would last the whole match, and the compiler
     // would (rightly) refuse `arr.remove` below. See RUST101.md, gotcha 5.
-    let found = arr.iter().position(|v| v.as_str() == Some(image));
+    let found = arr.iter().position(|v| entry_image(v) == Some(image));
+    // An older inline crop would leave with the entry: rescue it first.
+    let inline = found.and_then(|i| inline_anchor(arr.get(i)?));
     let added = match found {
         Some(i) => {
             arr.remove(i);
@@ -38,7 +42,23 @@ pub fn toggle(doc: &mut DocumentMut, set: &str, display: &str, image: &str) -> R
     } else {
         tidy(arr);
     }
+    if let Some(a) = inline {
+        set_anchor(doc, display, image, Some(a))?;
+    }
     Ok(added)
+}
+
+/// The crop in an older `{ image, anchor = [x, y] }` entry, if any.
+fn inline_anchor(v: &Value) -> Option<Anchor> {
+    let xy = v.as_inline_table()?.get("anchor")?.as_array()?;
+    let num = |i: usize| {
+        let v = xy.get(i)?;
+        v.as_float().or_else(|| v.as_integer().map(|n| n as f64))
+    };
+    Some(Anchor {
+        x: num(0)?,
+        y: num(1)?,
+    })
 }
 
 /// Create an empty set.
@@ -98,7 +118,7 @@ pub fn move_image(
         .with_context(|| format!("{display} has no images in {set:?}"))?;
     let from = arr
         .iter()
-        .position(|v| v.as_str() == Some(image))
+        .position(|v| entry_image(v) == Some(image))
         .with_context(|| format!("{image} isn't in {set:?} on {display}"))?;
     let to = from.saturating_add_signed(delta).min(arr.len() - 1);
     if to == from {
@@ -110,6 +130,93 @@ pub fn move_image(
     arr.insert(to, v);
     tidy(arr);
     Ok(true)
+}
+
+/// Set (or clear, with None or the center) an image's crop on a display:
+///
+/// ```toml
+/// [crops."src:path.png"]
+/// main = [0.5, 0.25]
+/// ```
+///
+/// Crops are metadata about the image, kept apart from sets, so removing an
+/// image from a set and adding it back keeps its crop.
+pub fn set_anchor(
+    doc: &mut DocumentMut,
+    display: &str,
+    image: &str,
+    anchor: Option<Anchor>,
+) -> Result<()> {
+    unlink_inline(doc, display, image);
+    let crops = doc
+        .entry("crops")
+        .or_insert_with(|| {
+            let mut t = Table::new();
+            t.set_implicit(true); // only `[crops."x"]` headers, no bare `[crops]`
+            Item::Table(t)
+        })
+        .as_table_mut()
+        .context("`crops` isn't a table")?;
+    match anchor.filter(|a| !a.is_center()) {
+        Some(a) => {
+            // Three decimals is far finer than anyone can see, and keeps the
+            // file readable: 0.35, not 0.35000000000000003.
+            let round = |v: f64| (v * 1000.0).round() / 1000.0;
+            let mut xy = Array::new();
+            xy.push(round(a.x));
+            xy.push(round(a.y));
+            let per_image = crops
+                .entry(image)
+                .or_insert_with(|| Item::Table(Table::new()))
+                .as_table_mut()
+                .with_context(|| format!("crops for {image} aren't a table"))?;
+            per_image.insert(display, value(xy));
+        }
+        None => {
+            if let Some(t) = crops.get_mut(image).and_then(Item::as_table_mut) {
+                t.remove(display);
+                if t.is_empty() {
+                    crops.remove(image);
+                }
+            }
+        }
+    }
+    if crops.is_empty() {
+        doc.remove("crops");
+    }
+    Ok(())
+}
+
+/// Turn older `{ image = "x", anchor = [..] }` entries for this image and
+/// display back into plain strings: the crop now lives in `[crops]`.
+fn unlink_inline(doc: &mut DocumentMut, display: &str, image: &str) {
+    let Some(sets) = doc.get_mut("sets").and_then(Item::as_table_mut) else {
+        return;
+    };
+    for (_, set) in sets.iter_mut() {
+        let Some(arr) = set.get_mut(display).and_then(Item::as_array_mut) else {
+            continue;
+        };
+        let hits: Vec<usize> = arr
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| v.is_inline_table() && entry_image(v) == Some(image))
+            .map(|(i, _)| i)
+            .collect();
+        for i in hits {
+            arr.replace(i, image);
+        }
+        tidy(arr);
+    }
+}
+
+/// The image an entry refers to: a plain string, or a table's `image`.
+fn entry_image(v: &Value) -> Option<&str> {
+    match v {
+        Value::String(s) => Some(s.value()),
+        Value::InlineTable(t) => t.get("image").and_then(Value::as_str),
+        _ => None,
+    }
 }
 
 fn sets_table(doc: &mut DocumentMut) -> Result<&mut Table> {
@@ -242,6 +349,48 @@ main = ["s:1", "s:2", "s:3"]
             assert!(!move_image(d, "B", "main", "s:1", -1).unwrap());
         });
         assert!(out.contains("\"s:1\",\n    \"s:3\",\n    \"s:2\""), "{out}");
+    }
+
+    #[test]
+    fn crops_live_outside_sets() {
+        let mut doc: DocumentMut =
+            "[sets.B]\nmain = [{ image = \"s:2\", anchor = [1, 1] }, \"s:3\"]\n"
+                .parse()
+                .unwrap();
+        set_anchor(
+            &mut doc,
+            "main",
+            "s:2",
+            Some(Anchor {
+                x: 0.3,
+                y: 1.0 / 3.0,
+            }),
+        )
+        .unwrap();
+        let out = doc.to_string();
+        assert!(
+            out.contains("[crops.\"s:2\"]\nmain = [0.3, 0.333]"),
+            "{out}"
+        );
+        assert!(
+            out.contains("main = [\n    \"s:2\",\n    \"s:3\",\n]"),
+            "{out}"
+        ); // inline form gone
+        // Removing the image from the set keeps its crop, even in the older form.
+        let mut old: DocumentMut = "[sets.B]\nmain = [{ image = \"s:2\", anchor = [1, 0.5] }]\n"
+            .parse()
+            .unwrap();
+        assert!(!toggle(&mut old, "B", "main", "s:2").unwrap());
+        assert!(
+            old.to_string()
+                .contains("[crops.\"s:2\"]\nmain = [1.0, 0.5]"),
+            "{old}"
+        );
+        assert!(!toggle(&mut doc, "B", "main", "s:2").unwrap());
+        assert!(doc.to_string().contains("[crops.\"s:2\"]"));
+        // Centering removes it, and the empty tables with it.
+        set_anchor(&mut doc, "main", "s:2", Some(Anchor::CENTER)).unwrap();
+        assert!(!doc.to_string().contains("crops"), "{doc}");
     }
 
     #[test]

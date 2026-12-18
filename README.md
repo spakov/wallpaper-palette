@@ -22,7 +22,9 @@ Previews use sixel (foot, WezTerm, …), kitty or iTerm2 graphics, and fall back
 | `j` `k` `g` `G` | move, top, bottom |
 | `^d` `^u` / `^f` `^b` (`PgDn` `PgUp`) | half / full page |
 | `space` | add/remove image in the current set and display |
-| `J` `K` | reorder it within the set (export numbers files in this order) |
+| `J` `K` | reorder it within the set (order for slideshows and `--names ordered`) |
+| `c` | crop frame: `hjkl` move, `HJKL` far, `0` center; any of `space` `enter` `esc` `c` leaves, keeping it |
+| `o` | overlay: show the crop frame on every image |
 | `[` `]` / `S` | previous/next set / sets panel |
 | `n` / `r` / `D` | new / rename (and retag) / delete the current set |
 | `d` | next display |
@@ -50,13 +52,38 @@ tv   = { size = "3840x2160", output = "HDMI-A-2" }  # output: optional, for `app
 
 [sets."Nord #dark #work"]
 main = ["wallpkgs:wallpapers/nord/nord-city.png"]
-tv   = ["mine:fog.jpg"]
+tv   = ["mine:fog.jpg", "mine:dunes.png"]
+
+[crops."mine:dunes.png"]
+tv = [0.5, 0.2]
 ```
 
 - **Images** are `source:path`.
 - **Git sources** fetch only file *names* (a partial clone), then check out only the images a set uses. Browsing a 250-image repo costs a few MB.
 - **`palette.lock`** pins each repo's commit and each image's sha256. `sync` honors the pins and works offline; `sync -u` moves to upstream. `apply` and `export` refuse images that changed since they were locked, and sync first if anything's missing.
 - **`sync`** warns when an image is smaller than its display or will crop badly.
+
+### Crops
+
+Screens crop wallpaper from the center. To keep a different part, give the image a crop **anchor** for that display: `[x, y]` from `[0, 0]` (keep the top-left) to `[1, 1]` (bottom-right). Easiest from browse: `c` shows a frame (what's dimmed gets cut). Move it with `hjkl` (`HJKL` for big steps); any way out of crop mode keeps it, and `0` re-centers. Only the direction the image actually crops moves. `o` turns on the overlay: a frame on every image, so you can see what each display would cut while you pick.
+
+Crops live in `[crops]`, as metadata about the image on each display, separate from sets. Removing an image from a set and adding it back keeps its crop, and every set showing it on that display uses the same one.
+
+### Spans
+
+One image across several screens:
+
+```toml
+[displays]
+work-left  = { size = "1920x1200", output = "DP-1" }
+work-right = { size = "1920x1200", output = "DP-2" }
+work       = { span = ["work-left", "work-right"], gap = 80 }   # 3920x1200
+
+[sets."Nord Wide #work"]
+work = ["wallpkgs:wallpapers/nord/nord-city.png"]
+```
+
+Screens sit left to right, vertically centered. `gap` is the pixels hidden by the bezels, so lines crossing the gap stay straight. Measure it in pixels at the screens' density, or eyeball it. A set uses either the span or its screens, not both. Fit is rated against the whole span, and browse frames each screen's piece.
 
 ## Apply
 
@@ -72,6 +99,7 @@ order = "random"   # or "set": your order from browse (J/K)
 - A set only changes the displays it lists.
 - The first apply saves your current wallpapers, and `wpal apply --restore` puts them back.
 - Images go in `~/.local/share/wallpaper-palette/applied/` as **hardlinks** (copies across drives). They don't depend on the cache: clearing `~/.cache` can't blank your desktop.
+- Images with an anchor, or on a span, are cut to each screen's exact shape and size, and saved as new files (Plasma's own crop then has nothing to cut). The rest stay hardlinks.
 - KDE Plasma for now. Elsewhere, apply prepares the folders and prints a stable path per display (`applied/<display>`) to point your wallpaper tool at.
 
 ## Export
@@ -81,6 +109,7 @@ order = "random"   # or "set": your order from browse (J/K)
 - Names are shuffled (`3fa91c2e.jpg`), and there's no index file. Use `--names ordered` (or `[export] names = "ordered"`) for `01-name.jpg`.
 - Every image is re-encoded, which drops embedded metadata (EXIF: camera, author, GPS). JPEG stays JPEG (quality 90); everything else becomes lossless PNG.
 - `--email` shrinks each image to the smallest size that still covers its screen, saves JPEG (quality 85), and splits files into `part-1/`, `part-2/`… that each fit a 15 MB email, a safe floor for 2026 mail servers. Send one email per part.
+- Images with an anchor are cut to the screen's shape. A span's images are cut into one piece per screen, in a folder per screen, with matching names. Other images stay whole.
 - `--display tv` exports one display. With several displays, each gets a subfolder.
 - The folder must be new or empty: with no marker file, wpal won't overwrite anything.
 

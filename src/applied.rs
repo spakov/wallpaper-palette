@@ -5,6 +5,10 @@
 //! and the data only goes away when the last name does. So clearing
 //! `~/.cache`, or moving a file out of a `dir` source, can't blank your
 //! desktop.
+//!
+//! Images that need cutting (a moved crop anchor, or a span across screens)
+//! are written as new files instead, already in each screen's exact shape, so
+//! the desktop's centered crop has nothing left to cut.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -13,6 +17,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
 
+use crate::imaging::{self, decode, encode_like, needs_cut, pieces, shrink_to_screen};
 use crate::lock::Lock;
 use crate::manifest::{ImageRef, Manifest};
 use crate::sources::{Cache, sha256_file, sha256_hex};
@@ -94,38 +99,87 @@ pub fn materialize(
     fs::create_dir_all(root)?;
     let mut out = BTreeMap::new();
     for (display, images) in displays {
-        let dir = root.join(format!("{display}.{stamp}"));
-        fs::create_dir_all(&dir)?;
+        // A span fills several screens: one folder each, files in step.
+        let layout = m.layout(display);
+        let screens = m.screens(display);
+        let mut dirs = Vec::new();
+        for screen in &screens {
+            let dir = root.join(format!("{screen}.{stamp}"));
+            fs::create_dir_all(&dir)?;
+            dirs.push(dir);
+        }
         let width = images.len().to_string().len().max(2);
-        let mut index = Index {
-            set: key,
-            display,
-            files: BTreeMap::new(),
-        };
-        let mut files = Vec::new();
-        for (i, (img, src)) in images.iter().zip(&sources[display.as_str()]).enumerate() {
+
+        // Cutting means decoding and encoding, so do those on every core.
+        let jobs: Vec<(usize, &ImageRef, &PathBuf)> = images
+            .iter()
+            .zip(&sources[display.as_str()])
+            .enumerate()
+            .map(|(i, (img, src))| (i, img, src))
+            .collect();
+        let made = imaging::par_map(&jobs, |&(i, img, src)| {
             let file = src
                 .file_name()
                 .context("image has no file name")?
                 .to_string_lossy();
             let name = format!("{:0width$}-{file}", i + 1);
-            let at = dir.join(&name);
-            link_or_copy(src, &at)?;
-            index.files.insert(
-                name,
-                Entry {
-                    image: img.to_string(),
-                    sha256: lock.images[&img.to_string()].clone(),
+            let anchor = m.anchor(display, img);
+            if !needs_cut(&layout, anchor) {
+                let at = dirs[0].join(&name);
+                link_or_copy(src, &at)?;
+                return Ok(vec![at]);
+            }
+            let (pic, format) = decode(src)?;
+            let mut files = Vec::new();
+            for ((piece, screen), dir) in pieces(&pic, &layout, anchor).into_iter().zip(&dirs) {
+                let piece = shrink_to_screen(piece, screen);
+                // Stays on this machine: high quality, fast PNG.
+                let (ext, bytes) = encode_like(&piece, format, 95, false)?;
+                let stem = Path::new(&name)
+                    .file_stem()
+                    .unwrap_or_default()
+                    .to_string_lossy();
+                let at = dir.join(format!("{stem}.{ext}"));
+                fs::write(&at, bytes)?;
+                files.push(at);
+            }
+            Ok(files)
+        })?;
+
+        for (s, (screen, dir)) in screens.iter().zip(&dirs).enumerate() {
+            let mut index = Index {
+                set: key,
+                display: screen,
+                files: BTreeMap::new(),
+            };
+            let mut files = Vec::new();
+            for (img, at) in images.iter().zip(&made) {
+                let at = &at[s];
+                index.files.insert(
+                    at.file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned(),
+                    Entry {
+                        image: img.to_string(),
+                        sha256: lock.images[&img.to_string()].clone(),
+                    },
+                );
+                files.push(at.clone());
+            }
+            let text = format!(
+                "# Made by `wpal apply`. wpal only deletes folders that have this file.\n\n{}",
+                toml::to_string(&index)?
+            );
+            fs::write(dir.join(MARKER), text)?;
+            out.insert(
+                screen.to_string(),
+                Applied {
+                    dir: dir.clone(),
+                    files,
                 },
             );
-            files.push(at);
         }
-        let text = format!(
-            "# Made by `wpal apply`. wpal only deletes folders that have this file.\n\n{}",
-            toml::to_string(&index)?
-        );
-        fs::write(dir.join(MARKER), text)?;
-        out.insert(display.clone(), Applied { dir, files });
     }
     Ok(out)
 }
