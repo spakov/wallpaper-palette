@@ -4,6 +4,15 @@ version = "0.1.0"
 edition = "2024"
 description = "Curate wallpaper sets from declared sources"
 authors = ["Link <3934369+spakov@users.noreply.github.com>"]
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/spakov/wallpaper-palette"
+readme = "README.md"
+keywords = ["wallpaper", "kde", "tui", "sixel", "desktop"]
+categories = ["command-line-utilities"]
+# The oldest Rust that builds it: some dependencies need 1.90.
+rust-version = "1.90"
+# Only what a user needs: no RUST101 exercises' scratch, no target/.
+include = ["src/**/*", "examples/palette.toml", "README.md", "RUST101.md", "LICENSE-*"]
 
 # R101: one package can build several binaries; this one builds `wpal`.
 [[bin]]

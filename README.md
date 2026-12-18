@@ -124,3 +124,7 @@ cargo build --release   # target/release/wpal
 ```
 
 New to Rust? See [RUST101.md](RUST101.md).
+
+## License
+
+Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option: the usual choice for Rust code.
