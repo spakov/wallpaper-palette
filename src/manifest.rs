@@ -536,7 +536,8 @@ impl Manifest {
             .iter()
             .filter(|(k, _)| {
                 let set = parse_set_key(k);
-                set.name.to_lowercase() == want
+                // Just tags (`"#work"`) means any name.
+                (want.is_empty() || set.name.to_lowercase() == want)
                     && q.tags
                         .iter()
                         .all(|t| set.tags.iter().any(|st| st.eq_ignore_ascii_case(t)))
@@ -675,6 +676,8 @@ desk = [0.25, 0]
             key("Catppuccin Mocha #dark #work").unwrap(),
             "Catppuccin Mocha #work #dark"
         );
+        assert_eq!(key("#work").unwrap(), "Catppuccin Mocha #work #dark");
+        assert!(key("#dark").is_err(), "two sets have #dark");
         assert_eq!(key("nord").unwrap(), "Nord");
         let err = key("Catppuccin Mocha #dark").unwrap_err().to_string();
         assert!(

@@ -19,6 +19,7 @@ mod dupes;
 mod edit;
 mod export;
 mod fit;
+mod i18n;
 mod imaging;
 mod kde;
 mod lock;
@@ -80,6 +81,8 @@ enum Cmd {
     /// Browse images and add them to sets (previews in the terminal)
     #[command(visible_alias = "b")]
     Browse,
+    /// Edit palette.toml in $VISUAL or $EDITOR, then check it
+    Config,
     /// List sets
     Sets {
         /// Only sets with all these tags (with or without the #)
@@ -175,6 +178,14 @@ fn run() -> Result<()> {
             let changed = browse::run(&config, &cache, color)?;
             if changed {
                 // New picks may need fetching and locking before export.
+                say!("palette.toml changed; syncing");
+                let m = Manifest::load(&config)?;
+                sync(&m, &cache, &lock_path, false, &[], color)?;
+            }
+            Ok(())
+        }
+        Cmd::Config => {
+            if edit_config(&config)? {
                 say!("palette.toml changed; syncing");
                 let m = Manifest::load(&config)?;
                 sync(&m, &cache, &lock_path, false, &[], color)?;
@@ -299,6 +310,59 @@ fn init(config: &Path) -> Result<()> {
     std::fs::write(config, include_str!("../examples/palette.toml"))?;
     say!("wrote {}", config.display());
     Ok(())
+}
+
+/// Open palette.toml in the user's editor until it parses (or they give
+/// up). Returns true if it changed.
+fn edit_config(config: &Path) -> Result<bool> {
+    if !config.exists() {
+        bail!(
+            "{} doesn't exist yet: `wpal init` writes one",
+            config.display()
+        );
+    }
+    let before = std::fs::read(config)?;
+    let editor = editor_command();
+    // `code --wait`, `subl -w`: the variable can carry arguments.
+    let mut words = editor.split_whitespace();
+    let program = words.next().context("$EDITOR is empty")?;
+    loop {
+        let status = std::process::Command::new(program)
+            .args(words.clone())
+            .arg(config)
+            .status()
+            .with_context(|| format!("starting {editor}"))?;
+        if !status.success() {
+            bail!("{editor} exited with {status}");
+        }
+        let Err(e) = Manifest::load(config) else {
+            break;
+        };
+        eprintln!("error: {e:#}");
+        if !std::io::stdin().is_terminal() || !ask("Edit again? [Y/n] ")? {
+            bail!("{} has errors; it's saved as is", config.display());
+        }
+    }
+    Ok(std::fs::read(config)? != before)
+}
+
+/// `$VISUAL`, then `$EDITOR`, then something every system has.
+fn editor_command() -> String {
+    ["VISUAL", "EDITOR"]
+        .iter()
+        .filter_map(|v| std::env::var(v).ok())
+        .find(|e| !e.trim().is_empty())
+        .unwrap_or_else(|| if cfg!(windows) { "notepad" } else { "vi" }.into())
+}
+
+/// A yes/no question on the terminal; yes unless they say no.
+fn ask(question: &str) -> Result<bool> {
+    use std::io::Write as _;
+    eprint!("{question}");
+    std::io::stderr().flush()?;
+    let mut answer = String::new();
+    std::io::stdin().read_line(&mut answer)?;
+    Ok(!answer.trim().to_lowercase().starts_with('n'))
 }
 
 fn sync(

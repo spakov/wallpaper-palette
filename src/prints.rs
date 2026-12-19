@@ -2,6 +2,7 @@
 //! images are the same picture (see `imaging::fingerprint`).
 //!
 //! Kept in the cache dir as `prints.tsv`, one "content id, hex, WxH" line
+//! (the hex is the shade pattern, then the average color)
 //! per image. Keyed by content id (`sources::Cache::listing`), never by name, so
 //! an entry can't go stale: changed bytes get a new id. Losing it is harmless;
 //! browse fills it in again as you look around.
@@ -89,16 +90,18 @@ impl Prints {
 }
 
 fn to_hex(p: &Print) -> String {
-    let mut s = String::with_capacity(p.len() * 2);
-    for b in p {
+    let mut s = String::with_capacity(Print::LEN * 2);
+    for b in p.to_bytes() {
         // Writing into a String can't fail.
         let _ = write!(s, "{b:02x}");
     }
     s
 }
 
+/// Lines from before prints had a color are the wrong length: skipped, so
+/// browse takes those prints again.
 fn from_hex(s: &str) -> Option<Print> {
-    let mut out = [0; 256];
+    let mut out = [0; Print::LEN];
     if s.len() != out.len() * 2 {
         return None;
     }
@@ -107,7 +110,7 @@ fn from_hex(s: &str) -> Option<Print> {
         // `&s[a..b]` panic; `get` just says None.
         *b = u8::from_str_radix(s.get(i * 2..i * 2 + 2)?, 16).ok()?;
     }
-    Some(out)
+    Some(Print::from_bytes(&out))
 }
 
 #[cfg(test)]
@@ -118,9 +121,12 @@ mod tests {
     fn round_trips_and_skips_junk() {
         let dir = std::env::temp_dir().join(format!("wpal-prints-{}", std::process::id()));
         let mut p = Prints::load(&dir);
-        let mut print = [0u8; 256];
-        print[0] = 0xab;
-        print[255] = 7;
+        let mut print = Print {
+            shade: [0; 256],
+            color: [1, 2, 3],
+        };
+        print.shade[0] = 0xab;
+        print.shade[255] = 7;
         p.insert("git:abc".into(), print, (3440, 1440));
         p.save().unwrap();
         fs::write(

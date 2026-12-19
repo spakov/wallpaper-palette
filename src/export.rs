@@ -4,7 +4,8 @@
 //! shuffled by default, there's no index, and every image is re-encoded,
 //! because a plain copy keeps embedded metadata (EXIF: camera, author,
 //! sometimes GPS). `--email` also shrinks images to their screen size,
-//! switches to JPEG and splits the files into parts that fit in one email.
+//! switches photos to JPEG (flat art stays PNG when that's smaller) and
+//! splits the files into parts that fit in one email.
 //!
 //! Images with a crop anchor are cut to the screen's shape. A span's images
 //! are cut into one piece per screen, in a subfolder per screen, with the
@@ -16,6 +17,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, bail};
+use image::{DynamicImage, ImageFormat};
 use serde::Deserialize;
 
 use crate::applied::verify;
@@ -82,6 +84,9 @@ pub fn export(
     opts: &Options,
 ) -> Result<()> {
     let (key, displays) = m.find_set(query)?;
+    if displays.values().all(Vec::is_empty) {
+        bail!("set {key:?} has no images yet");
+    }
     let chosen: Vec<(&String, &Vec<_>)> = displays
         .iter()
         .filter(|(d, _)| opts.display.as_ref().is_none_or(|want| want == *d))
@@ -187,35 +192,63 @@ fn encode(path: &Path, layout: &Layout, anchor: Anchor, email: bool) -> Result<E
         vec![(img, layout.canvas)]
     };
 
+    if email {
+        let shrunk: Vec<DynamicImage> = (parts.into_iter())
+            .map(|(piece, screen)| {
+                if cut {
+                    shrink_to_screen(piece, screen)
+                } else {
+                    shrink_to_cover(piece, screen)
+                }
+            })
+            .collect();
+        let (ext, pieces) = email_encode(&shrunk, format)?;
+        return Ok(Encoded { stem, ext, pieces });
+    }
+
     let mut ext = "jpg";
     let mut out = Vec::new();
-    for (piece, screen) in parts {
-        if email {
-            let piece = if cut {
-                shrink_to_screen(piece, screen)
-            } else {
-                shrink_to_cover(piece, screen)
-            };
-            let mut bytes = jpeg(&piece, EMAIL_QUALITIES[0])?;
-            // Rare: one image too big for a whole email. Trade quality for size.
-            for &q in &EMAIL_QUALITIES[1..] {
-                if (bytes.len() as u64) <= EMAIL_BUDGET {
-                    break;
-                }
-                bytes = jpeg(&piece, q)?;
-            }
-            out.push(bytes);
-        } else {
-            let (e, bytes) = encode_like(&piece, format, JPEG_QUALITY, true)?;
-            ext = e;
-            out.push(bytes);
-        }
+    for (piece, _) in parts {
+        let (e, bytes) = encode_like(&piece, format, JPEG_QUALITY, true)?;
+        ext = e;
+        out.push(bytes);
     }
     Ok(Encoded {
         stem,
         ext,
         pieces: out,
     })
+}
+
+/// For email: JPEG, except that a source that wasn't a JPEG stays PNG when
+/// that's smaller. Solid colors, gradients and flat art compress better
+/// losslessly, and JPEG would smudge their edges.
+fn email_encode(
+    pieces: &[DynamicImage],
+    format: Option<ImageFormat>,
+) -> Result<(&'static str, Vec<Vec<u8>>)> {
+    let mut jpegs = Vec::new();
+    for piece in pieces {
+        let mut bytes = jpeg(piece, EMAIL_QUALITIES[0])?;
+        // Rare: one image too big for a whole email. Trade quality for size.
+        for &q in &EMAIL_QUALITIES[1..] {
+            if (bytes.len() as u64) <= EMAIL_BUDGET {
+                break;
+            }
+            bytes = jpeg(piece, q)?;
+        }
+        jpegs.push(bytes);
+    }
+    if format != Some(ImageFormat::Jpeg) {
+        let pngs = (pieces.iter())
+            .map(|p| imaging::png(p, true))
+            .collect::<Result<Vec<_>>>()?;
+        let total = |v: &[Vec<u8>]| v.iter().map(|b| b.len() as u64).sum::<u64>();
+        if total(&pngs) < total(&jpegs) && pngs.iter().all(|b| b.len() as u64 <= EMAIL_BUDGET) {
+            return Ok(("png", pngs));
+        }
+    }
+    Ok(("jpg", jpegs))
 }
 
 fn name_all(encoded: &[Encoded], naming: Naming, seq: &mut Seq) -> Vec<String> {
@@ -299,6 +332,29 @@ mod tests {
             ext: "jpg",
             pieces: vec![vec![0; n]],
         }
+    }
+
+    #[test]
+    fn email_keeps_flat_art_as_png_and_photos_as_jpeg() {
+        let solid = DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+            800,
+            600,
+            image::Rgb([245, 194, 231]),
+        ));
+        let (ext, _) = email_encode(std::slice::from_ref(&solid), Some(ImageFormat::Png)).unwrap();
+        assert_eq!(ext, "png");
+        // A JPEG source stays JPEG, whatever it holds.
+        let (ext, _) = email_encode(&[solid], Some(ImageFormat::Jpeg)).unwrap();
+        assert_eq!(ext, "jpg");
+        // Noise: what photos look like to a compressor.
+        let mut n = 12345u32;
+        let noisy = DynamicImage::ImageRgb8(image::RgbImage::from_fn(400, 300, |_, _| {
+            n = n.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            let b = n.to_le_bytes();
+            image::Rgb([b[1], b[2], b[3]])
+        }));
+        let (ext, _) = email_encode(&[noisy], Some(ImageFormat::Png)).unwrap();
+        assert_eq!(ext, "jpg");
     }
 
     #[test]

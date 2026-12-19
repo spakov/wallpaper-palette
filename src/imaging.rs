@@ -128,21 +128,60 @@ pub fn encode_like(
     }
 }
 
-/// What an image looks like, in 256 bytes: a 16x16 grayscale thumbnail.
-/// Resized, re-encoded or recolored copies of a picture keep the same
+/// What an image looks like: a 16x16 grayscale thumbnail, plus its average
+/// color. Resized, re-encoded or recolored copies of a picture keep the same
 /// pattern of light and dark, so their thumbnails rise and fall together.
-pub type Print = [u8; 256];
+/// The color only matters for flat images, which have no pattern.
+// R101: `Copy` + `PartialEq` on a plain struct of arrays: 259 bytes that
+// copy and compare like a number would.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Print {
+    pub shade: [u8; 256],
+    pub color: [u8; 3],
+}
+
+impl Print {
+    pub const LEN: usize = 259;
+
+    pub fn to_bytes(self) -> [u8; Self::LEN] {
+        let mut out = [0; Self::LEN];
+        out[..256].copy_from_slice(&self.shade);
+        out[256..].copy_from_slice(&self.color);
+        out
+    }
+
+    pub fn from_bytes(b: &[u8; Self::LEN]) -> Self {
+        let mut p = Print {
+            shade: [0; 256],
+            color: [0; 3],
+        };
+        p.shade.copy_from_slice(&b[..256]);
+        p.color.copy_from_slice(&b[256..]);
+        p
+    }
+}
 
 pub fn fingerprint(img: &DynamicImage) -> Print {
     // A cheap box-filter thumbnail first, so huge images don't cost the
     // smooth filter's full price. Both steps keep enough to compare.
-    let g = img
-        .thumbnail(256, 256)
-        .resize_exact(16, 16, FilterType::Triangle)
-        .to_luma8();
-    let mut out = [0; 256];
-    out.copy_from_slice(g.as_raw());
-    out
+    let small = img.thumbnail(256, 256);
+    let mut shade = [0; 256];
+    shade.copy_from_slice(
+        small
+            .resize_exact(16, 16, FilterType::Triangle)
+            .to_luma8()
+            .as_raw(),
+    );
+    let rgb = small.to_rgb8();
+    let n = u64::from(rgb.width()) * u64::from(rgb.height());
+    let mut sum = [0u64; 3];
+    for px in rgb.pixels() {
+        for (s, &v) in sum.iter_mut().zip(&px.0) {
+            *s += u64::from(v);
+        }
+    }
+    let color = sum.map(|s| (s / n.max(1)) as u8);
+    Print { shade, color }
 }
 
 /// How alike two prints are, from 1.0 (same) down to -1.0 (negative).
@@ -150,21 +189,29 @@ pub fn fingerprint(img: &DynamicImage) -> Print {
 /// darker copy still scores near 1.0, and two different dark pictures don't
 /// look alike just because both are mostly dark.
 pub fn similarity(a: &Print, b: &Print) -> f64 {
-    let mean = |p: &Print| p.iter().map(|&v| f64::from(v)).sum::<f64>() / 256.0;
-    let (ma, mb) = (mean(a), mean(b));
+    let mean = |p: &[u8; 256]| p.iter().map(|&v| f64::from(v)).sum::<f64>() / 256.0;
+    let (ma, mb) = (mean(&a.shade), mean(&b.shade));
     let (mut ab, mut aa, mut bb) = (0.0, 0.0, 0.0);
     // R101: `zip` walks two iterators in step, like Python's zip.
-    for (&x, &y) in a.iter().zip(b) {
+    for (&x, &y) in a.shade.iter().zip(&b.shade) {
         let (dx, dy) = (f64::from(x) - ma, f64::from(y) - mb);
         ab += dx * dy;
         aa += dx * dx;
         bb += dy * dy;
     }
-    // A flat image has no pattern to correlate: only its shade can match.
-    if aa < 1.0 || bb < 1.0 {
-        return if (ma - mb).abs() < 8.0 { 1.0 } else { 0.0 };
+    // A flat image (spread under 2 levels: too faint to see at this size)
+    // has no pattern to correlate. Two flat ones match only by color, since
+    // pink and teal can be equally bright; a flat one never matches a
+    // pattern, however faint, or every solid would join every gradient.
+    const FLAT: f64 = 256.0 * 2.0 * 2.0;
+    match (aa < FLAT, bb < FLAT) {
+        (true, true) => {
+            let close = (a.color.iter().zip(&b.color)).all(|(&x, &y)| x.abs_diff(y) < 8);
+            if close { 1.0 } else { 0.0 }
+        }
+        (false, false) => ab / (aa * bb).sqrt(),
+        _ => 0.0,
     }
-    ab / (aa * bb).sqrt()
 }
 
 /// Close enough to call them the same picture.
@@ -256,5 +303,35 @@ mod tests {
         };
         assert!(similarity(&gray(30), &gray(32)) >= ALIKE);
         assert!(similarity(&gray(30), &gray(200)) < ALIKE);
+    }
+
+    #[test]
+    fn flat_images_compare_by_color_not_just_shade() {
+        let solid = |rgb| {
+            fingerprint(&DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+                64,
+                64,
+                image::Rgb(rgb),
+            )))
+        };
+        // Pink and teal of about the same brightness.
+        let (pink, teal) = (solid([245, 160, 200]), solid([60, 215, 200]));
+        assert!(
+            pink.shade
+                .iter()
+                .zip(&teal.shade)
+                .all(|(a, b)| a.abs_diff(*b) < 8)
+        );
+        assert!(similarity(&pink, &teal) < ALIKE);
+        assert!(similarity(&pink, &solid([243, 162, 199])) >= ALIKE);
+        // A flat image is never like a patterned one.
+        let stripes = DynamicImage::ImageRgb8(image::RgbImage::from_fn(64, 64, |x, _| {
+            if x % 16 < 8 {
+                image::Rgb([245, 160, 200])
+            } else {
+                image::Rgb([200, 120, 160])
+            }
+        }));
+        assert!(similarity(&pink, &fingerprint(&stripes)) < ALIKE);
     }
 }

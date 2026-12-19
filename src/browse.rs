@@ -6,15 +6,21 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
+use std::io::Write as _;
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use image::imageops::FilterType;
 use image::{DynamicImage, Rgba};
-use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::crossterm::event::{
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
+    KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
+use ratatui::crossterm::execute;
+use ratatui::crossterm::terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate};
 use ratatui::layout::{Constraint, Layout, Rect, Size};
 use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
@@ -31,6 +37,7 @@ use toml_edit::DocumentMut;
 use crate::crop::{self, Anchor};
 use crate::edit;
 use crate::fit::{Fit, Level};
+use crate::i18n::{count, tr};
 use crate::imaging::{self, Print};
 use crate::manifest::{ImageRef, Manifest};
 use crate::prints::Prints;
@@ -120,6 +127,9 @@ pub fn run(config: &Path, cache: &Cache, color: bool) -> Result<bool> {
     // So tell crossterm to stand down; the plain theme sends no colors anyway.
     ratatui::crossterm::style::force_color_output(true);
     let mut terminal = ratatui::init();
+    // Clicks and the wheel come to us as events now. (Shift+drag still
+    // selects text in most terminals.)
+    let _ = execute!(std::io::stdout(), EnableMouseCapture);
     // Ask the terminal what graphics it supports. Must happen before we read keys.
     let picker = Picker::from_query_stdio().unwrap_or_else(|_| Picker::halfblocks());
     let theme = if color {
@@ -141,8 +151,18 @@ pub fn run(config: &Path, cache: &Cache, color: bool) -> Result<bool> {
         let _ = app.prints.save();
         Ok(app.dirty)
     });
+    // An empty pointer shape hands the pointer back to the terminal.
+    let _ = execute!(std::io::stdout(), DisableMouseCapture);
+    let _ = write!(std::io::stdout(), "{}", pointer_shape(""));
     ratatui::restore();
     result
+}
+
+/// OSC 22: ask the terminal for a mouse pointer shape (CSS cursor names,
+/// like `pointer` for the hand). foot, kitty, WezTerm and others know it;
+/// the rest ignore it.
+fn pointer_shape(name: &str) -> String {
+    format!("\x1b]22;{name}\x1b\\")
 }
 
 // ---------------------------------------------------------------------------
@@ -364,7 +384,7 @@ enum Mode {
     Crop,
 }
 
-/// The list's columns, left to right. The two mark columns sit at the right
+/// The list's columns, left to right. The mark columns sit at the right
 /// edge, next to the preview, and stay put; the rest scroll sideways when
 /// the terminal is too narrow (`table::visible`).
 #[derive(Clone, Copy, PartialEq)]
@@ -386,9 +406,9 @@ impl Col {
         Col::Name,
         Col::Source,
         Col::Size,
-        Col::Set,
-        Col::Dup,
         Col::Wall,
+        Col::Dup,
+        Col::Set,
     ];
 
     /// Mark columns: one character, pinned to the right edge.
@@ -492,6 +512,14 @@ struct App<'a> {
     view: Vec<usize>,
     list: ListState,
     list_height: u16,
+    /// Where the list was last drawn, so a click can find its row.
+    list_area: Rect,
+    /// Ring the terminal bell after the next draw (j/k past either end).
+    bell: bool,
+    /// The mouse pointer shape we last asked for.
+    pointer: &'static str,
+    /// For the loading spinner.
+    started: Instant,
     filter: String,
     source: Option<String>,
     used_only: bool,
@@ -563,6 +591,10 @@ impl<'a> App<'a> {
             view: Vec::new(),
             list: ListState::default(),
             list_height: 10,
+            list_area: Rect::default(),
+            bell: false,
+            pointer: "",
+            started: Instant::now(),
             filter: String::new(),
             source: None,
             used_only: false,
@@ -985,7 +1017,7 @@ impl<'a> App<'a> {
         };
         let (Some(set), Some(display)) = (self.set_key().cloned(), self.display_name().cloned())
         else {
-            self.status = "no set yet: press n".into();
+            self.status = tr("no set yet: press n").into();
             return;
         };
         let twin = self.selected_twin().map(|t| t.id.clone());
@@ -998,6 +1030,20 @@ impl<'a> App<'a> {
             Err(e) => format!("{e:#}"),
         };
         self.refresh_view();
+    }
+
+    /// Add the selected image to the set, if it isn't there already. Keeps
+    /// any status already showing (a saved crop) after the `+`.
+    fn add_to_set(&mut self) {
+        let Some(item) = self.selected() else { return };
+        if self.target().contains(&item.img) {
+            return;
+        }
+        let before = std::mem::take(&mut self.status);
+        self.toggle();
+        if !before.is_empty() {
+            self.status = format!("{} · {before}", self.status);
+        }
     }
 
     fn new_set(&mut self, name: String) {
@@ -1044,7 +1090,7 @@ impl<'a> App<'a> {
     fn reorder(&mut self, delta: isize) {
         let Some(item) = self.selected() else { return };
         if !self.target().contains(&item.img) {
-            self.status = "not in this set".into();
+            self.status = tr("not in this set").into();
             return;
         }
         let id = item.id.clone();
@@ -1160,8 +1206,13 @@ impl<'a> App<'a> {
             let size = terminal.size()?;
             let a = areas(Rect::new(0, 0, size.width, size.height), self.list_width());
             self.list_height = a.list.height;
+            self.list_area = a.list;
             self.request_preview(a.image);
             self.receive_prints();
+            // One synchronized update per frame: the terminal shows nothing
+            // until it ends, so a full repaint never flashes a blank screen.
+            // Terminals without it (mode 2026) ignore the request.
+            execute!(terminal.backend_mut(), BeginSynchronizedUpdate)?;
             // R101: `|` (not `||`) on bools runs both sides: `receive` has
             // to happen whether or not a repaint was already due.
             if self.receive() | std::mem::take(&mut self.repaint) {
@@ -1170,14 +1221,29 @@ impl<'a> App<'a> {
                 terminal.clear()?;
             }
             terminal.draw(|f| self.draw(f))?;
+            execute!(terminal.backend_mut(), EndSynchronizedUpdate)?;
+            if std::mem::take(&mut self.bell) {
+                terminal.backend_mut().write_all(b"\x07")?;
+                terminal.backend_mut().flush()?;
+            }
 
             if event::poll(Duration::from_millis(50))? {
-                // R101: Windows reports key release too; only act on presses.
-                if let Event::Key(k) = event::read()?
-                    && k.kind == KeyEventKind::Press
-                    && !self.key(k)
-                {
-                    return Ok(());
+                match event::read()? {
+                    // R101: Windows reports key release too; only act on presses.
+                    Event::Key(k) if k.kind == KeyEventKind::Press => {
+                        if !self.key(k) {
+                            return Ok(());
+                        }
+                    }
+                    Event::Mouse(m) => {
+                        let want = self.mouse(m);
+                        if want != self.pointer {
+                            self.pointer = want;
+                            write!(terminal.backend_mut(), "{}", pointer_shape(want))?;
+                            terminal.backend_mut().flush()?;
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
@@ -1211,6 +1277,49 @@ impl<'a> App<'a> {
         }
     }
 
+    /// Handle the mouse: a click selects a row, the wheel scrolls. Returns
+    /// the pointer shape for where it is: a hand over rows you can click.
+    fn mouse(&mut self, m: MouseEvent) -> &'static str {
+        let browsing = self.mode == Mode::Normal && !self.sets_open && !self.help_open;
+        if !browsing {
+            return "default";
+        }
+        let row = self.list_row(m.column, m.row);
+        match m.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                if let Some(pos) = row {
+                    self.status.clear();
+                    self.list.select(Some(pos));
+                }
+            }
+            MouseEventKind::ScrollDown => self.scroll(3),
+            MouseEventKind::ScrollUp => self.scroll(-3),
+            _ => {}
+        }
+        if row.is_some() { "pointer" } else { "default" }
+    }
+
+    /// The list position under a screen cell, if there's a row there.
+    fn list_row(&self, x: u16, y: u16) -> Option<usize> {
+        let a = self.list_area;
+        let inside = (a.x..a.x + a.width).contains(&x) && (a.y..a.y + a.height).contains(&y);
+        let pos = self.list.offset() + usize::from(y.checked_sub(a.y)?);
+        (inside && pos < self.view.len()).then_some(pos)
+    }
+
+    /// Scroll the list without moving the selection, like vi's ^e/^y. If
+    /// the selection would scroll out of sight, it stays at the edge.
+    fn scroll(&mut self, delta: isize) {
+        let height = usize::from(self.list_height).max(1);
+        let max = self.view.len().saturating_sub(height);
+        let offset = self.list.offset().saturating_add_signed(delta).min(max);
+        *self.list.offset_mut() = offset;
+        if let Some(sel) = self.list.selected() {
+            let last = (offset + height - 1).min(self.view.len().saturating_sub(1));
+            self.list.select(Some(sel.clamp(offset, last)));
+        }
+    }
+
     fn start_crop(&mut self) {
         let (Some(item), Some(display)) = (self.selected(), self.display_name()) else {
             return;
@@ -1218,7 +1327,7 @@ impl<'a> App<'a> {
         let layout = self.m.layout(display);
         let anchor = self.m.anchor(display, &item.img);
         if !needs_cut_possible(self.crop_axes(), &layout) {
-            self.status = "fits exactly: nothing to crop".into();
+            self.status = tr("fits exactly: nothing to crop").into();
             return;
         }
         // R101: `item` borrows from `self`, so `self` can't change while
@@ -1263,8 +1372,14 @@ impl<'a> App<'a> {
                 return;
             }
             // Every way out keeps the crop: like adding to a set, it's saved
-            // as you go. `0` is the way back to the center.
-            KeyCode::Enter | KeyCode::Esc | KeyCode::Char(' ' | 'c' | 'q') => {
+            // as you go. `0` is the way back to the center. Space also adds
+            // the image to the set (never removes it): you framed it because
+            // you want it.
+            KeyCode::Char(' ') => {
+                self.save_crop();
+                return self.add_to_set();
+            }
+            KeyCode::Enter | KeyCode::Esc | KeyCode::Char('c' | 'q') => {
                 return self.save_crop();
             }
             _ => return,
@@ -1379,7 +1494,7 @@ impl<'a> App<'a> {
             KeyCode::Char('n') => self.prompt(Mode::NewSet, String::new()),
             KeyCode::Char('r') => match self.set_key().cloned() {
                 Some(key) => self.prompt(Mode::Rename, key),
-                None => self.status = "no set yet: press n".into(),
+                None => self.status = tr("no set yet: press n").into(),
             },
             KeyCode::Char('D') if self.set_key().is_some() => self.mode = Mode::ConfirmDelete,
             _ => return None,
@@ -1479,6 +1594,10 @@ impl<'a> App<'a> {
         // R101: integer overflow is a bug Rust takes seriously (it panics in
         // debug builds). `saturating_add_signed` clamps instead.
         let next = cur.saturating_add_signed(delta).min(last);
+        // Bump into either end: beep, like vi and less. Not for g/G.
+        if next == cur && delta.unsigned_abs() < usize::MAX / 2 {
+            self.bell = true;
+        }
         self.list.select(Some(next));
     }
 
@@ -1603,8 +1722,8 @@ impl<'a> App<'a> {
             })
             .collect();
         let block = Block::bordered()
-            .title(" sets ")
-            .title_bottom(" j/k pick  n new  r rename  D delete  enter done ");
+            .title(tr(" sets "))
+            .title_bottom(tr(" j/k pick  n new  r rename  D delete  enter done "));
         let list = List::new(items)
             .block(block)
             .highlight_style(self.t.selected);
@@ -1625,7 +1744,7 @@ impl<'a> App<'a> {
             ("@", "on this display's wallpaper now (KDE Plasma)"),
             (
                 "c",
-                "crop frame: hjkl move (HJKL far), 0 center, space done",
+                "crop: hjkl move (HJKL far), 0 center, space keep + add, esc keep",
             ),
             ("[ ]", "previous/next set"),
             ("S", "sets panel"),
@@ -1638,6 +1757,7 @@ impl<'a> App<'a> {
                 "/",
                 "filter; on a mark column: only marked rows; esc clears",
             ),
+            ("mouse", "click selects, wheel scrolls"),
             ("q", "quit (syncs if changed)"),
         ];
         let lines: Vec<Line> = KEYS
@@ -1645,13 +1765,13 @@ impl<'a> App<'a> {
             .map(|(k, what)| {
                 Line::from(vec![
                     Span::raw(format!("{k:>14}  ")).style(self.t.accent),
-                    Span::raw(*what),
+                    Span::raw(tr(what)),
                 ])
             })
             .collect();
         f.render_widget(Clear, area);
         f.render_widget(
-            Paragraph::new(lines).block(Block::bordered().title(" keys ")),
+            Paragraph::new(lines).block(Block::bordered().title(tr(" keys "))),
             area,
         );
     }
@@ -1666,7 +1786,7 @@ impl<'a> App<'a> {
                     spans.push(Span::raw(format!(" #{t}")).style(self.t.dim));
                 }
             }
-            None => spans.push(Span::raw("no sets").style(self.t.dim)),
+            None => spans.push(Span::raw(tr("no sets")).style(self.t.dim)),
         }
         if let Some(d) = self.display_name() {
             spans.push(Span::raw("  › ").style(self.t.dim));
@@ -1675,9 +1795,12 @@ impl<'a> App<'a> {
         }
         // "where am I / how many match", plus the total when filtered.
         let at = self.list.selected().map_or(0, |i| i + 1);
-        let mut center = vec![Span::raw(format!("{at}/{}", self.view.len())).bold()];
+        let mut center =
+            vec![Span::raw(format!("{}/{}", count(at), count(self.view.len()))).bold()];
         if self.view.len() != self.items.len() {
-            center.push(Span::raw(format!(" of {}", self.items.len())).style(self.t.dim));
+            center.push(
+                Span::raw(format!("{}{}", tr(" of "), count(self.items.len()))).style(self.t.dim),
+            );
         }
         let mut right = Vec::new();
         let mut tag = |text: String| {
@@ -1691,10 +1814,10 @@ impl<'a> App<'a> {
             tag(format!("only {}", c.word()));
         }
         if self.used_only {
-            tag("in set".into());
+            tag(tr("in set").into());
         }
-        right.push(Span::raw("source: ").style(self.t.dim));
-        right.push(Span::raw(self.source.as_deref().unwrap_or("all")).bold());
+        right.push(Span::raw(tr("source: ")).style(self.t.dim));
+        right.push(Span::raw(self.source.as_deref().unwrap_or(tr("all"))).bold());
         let right = Line::from(right);
         (Line::from(spans), Line::from(center), right)
     }
@@ -1877,9 +2000,27 @@ impl<'a> App<'a> {
         } else {
             let msg = match &self.failed {
                 Some((k, e)) if *k == key => Line::raw(e.as_str()).style(self.t.bad),
-                _ => Line::raw("…").style(self.t.dim),
+                _ => {
+                    // Plain ASCII: some fonts ship blank braille and circles.
+                    let spin = ["|", "/", "-", "\\"];
+                    let tick = (self.started.elapsed().as_millis() / 120) as usize;
+                    Line::raw(format!("{} {}", spin[tick % spin.len()], tr("loading")))
+                        .style(self.t.dim)
+                }
             };
-            f.render_widget(Paragraph::new(msg), image);
+            // In the middle of where the image will be.
+            let mid = image.height / 2;
+            let area = Rect {
+                y: image.y + mid,
+                height: image.height - mid,
+                ..image
+            };
+            f.render_widget(
+                Paragraph::new(msg)
+                    .centered()
+                    .wrap(ratatui::widgets::Wrap { trim: true }),
+                area,
+            );
         }
     }
 
@@ -1933,22 +2074,22 @@ impl<'a> App<'a> {
             Mode::Filter => Line::from(vec![
                 Span::raw(format!("/ in {}: ", self.filter_col.word())).style(self.t.key),
                 Span::raw(format!("{}▏", self.input)),
-                Span::raw("   enter keeps it, esc clears"),
+                Span::raw(tr("   enter keeps it, esc clears")),
             ]),
             Mode::NewSet | Mode::Rename => Line::from(vec![
-                Span::raw(if self.mode == Mode::NewSet {
+                Span::raw(tr(if self.mode == Mode::NewSet {
                     "new set: "
                 } else {
                     "rename: "
-                })
+                }))
                 .style(self.t.accent),
                 Span::raw(format!("{}▏", self.input)),
-                Span::raw("   Name #tag #tag").style(self.t.dim),
+                Span::raw(tr("   Name #tag #tag")).style(self.t.dim),
             ]),
             Mode::ConfirmDelete => Line::from(vec![
-                Span::raw("delete ").style(self.t.bad),
+                Span::raw(tr("delete ")).style(self.t.bad),
                 Span::raw(self.set_key().map_or("", String::as_str)),
-                Span::raw("? y/n").style(self.t.bad),
+                Span::raw(tr("? y/n")).style(self.t.bad),
             ]),
             // Loud on purpose: a mode you can't see is a mode you can't leave.
             Mode::Crop => Line::from(vec![
@@ -1958,13 +2099,13 @@ impl<'a> App<'a> {
                         .add_modifier(Modifier::REVERSED | Modifier::BOLD),
                 ),
                 Span::raw(format!("  {:.2}, {:.2}", self.crop.x, self.crop.y)),
-                Span::raw(match self.crop_axes() {
+                Span::raw(tr(match self.crop_axes() {
                     (true, false) => "   h l move  H L far  0 center",
                     (false, true) => "   j k move  J K far  0 center",
                     _ => "   hjkl move  HJKL far  0 center",
-                })
+                }))
                 .style(self.t.dim),
-                Span::raw("   esc/space: done (keeps it)").style(self.t.accent),
+                Span::raw(tr("   space: keep + add to set  esc: keep")).style(self.t.accent),
             ]),
             Mode::Normal if !self.status.is_empty() => Line::raw(self.status.as_str()),
             Mode::Normal => self.hints(width),
@@ -1976,8 +2117,11 @@ impl App<'_> {
     /// The status bar's key reminders, as many as fit, least useful
     /// dropped first. `?` and `q` always stay, so you can't get stuck.
     fn hints(&self, width: u16) -> Line<'_> {
+        // A filter hides rows: say so where the eye goes for keys, and how
+        // to get them back.
+        let filtered = !self.filter.is_empty() || self.marked.is_some();
         // (key, what it does, how much it matters)
-        const HINTS: &[(&str, &str, u8)] = &[
+        let mut hints: Vec<(&str, &str, u8)> = vec![
             ("space", "add/remove", 9),
             ("c", "crop", 4),
             ("o", "overlay", 1),
@@ -1986,23 +2130,35 @@ impl App<'_> {
             ("d", "display", 5),
             ("s", "source", 7),
             ("h l", "column", 3),
-            ("/", "filter", 8),
+            ("/", if filtered { "filtered" } else { "filter" }, 8),
             ("?", "keys", 10),
             ("q", "quit", 10),
         ];
-        let sizes: Vec<(usize, u8)> = HINTS
+        if filtered {
+            hints.insert(9, ("esc", "unfilter", 9));
+        }
+        let sizes: Vec<(usize, u8)> = hints
             .iter()
-            .map(|(k, what, rank)| (k.chars().count() + 1 + what.len(), *rank))
+            .map(|(k, what, rank)| (k.chars().count() + 1 + tr(what).chars().count(), *rank))
             .collect();
         let keep = table::hints_that_fit(&sizes, 2, usize::from(width));
         let mut spans = Vec::new();
         for (n, &i) in keep.iter().enumerate() {
-            let (k, what, _) = HINTS[i];
+            let (k, what, _) = hints[i];
             if n > 0 {
                 spans.push(Span::raw("  "));
             }
-            spans.push(Span::styled(k, self.t.key));
-            spans.push(Span::raw(format!(" {what}")));
+            let loud = filtered && (k == "/" || k == "esc");
+            // On the bar's own background: reversed accent reads on any theme.
+            let style = if loud {
+                self.t
+                    .accent
+                    .add_modifier(Modifier::REVERSED | Modifier::BOLD)
+            } else {
+                Style::new()
+            };
+            spans.push(Span::styled(k, if loud { style } else { self.t.key }));
+            spans.push(Span::styled(format!(" {}", tr(what)), style));
         }
         Line::from(spans)
     }

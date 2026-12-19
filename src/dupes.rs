@@ -239,8 +239,11 @@ mod tests {
     fn print(seed: u8) -> Print {
         // A ramp whose direction depends on the seed: different seeds give
         // patterns that don't correlate.
-        let mut p = [0u8; 256];
-        for (i, v) in p.iter_mut().enumerate() {
+        let mut p = Print {
+            shade: [0; 256],
+            color: [0; 3],
+        };
+        for (i, v) in p.shade.iter_mut().enumerate() {
             let (x, y) = ((i % 16) as u8, (i / 16) as u8);
             *v = match seed {
                 0 => x * 16,
@@ -255,7 +258,7 @@ mod tests {
     fn groups_chain_and_leave_strangers_alone() {
         let (a, b, c) = (print(0), print(1), print(2));
         let mut a2 = a;
-        a2[0] = 40; // a slightly different copy of a
+        a2.shade[0] = 40; // a slightly different copy of a
         let prints = [Some(&a), Some(&b), Some(&a2), None, Some(&c)];
         let groups = group(&prints, 0.95);
         assert!(groups.contains(&vec![0, 2]));

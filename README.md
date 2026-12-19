@@ -8,6 +8,7 @@ wpal sync                       # fetch sources, pin them in palette.lock
 wpal browse                     # pick images for sets, with previews (alias: b)
 wpal ls                         # list what's available (* = in a set)
 wpal sets -t dark               # sets tagged #dark
+wpal config                     # edit palette.toml in $EDITOR, then check it
 wpal dupes                      # the same picture in several places
 wpal apply "Catppuccin Mocha"   # make it your wallpaper (KDE Plasma)
 wpal apply --restore            # back to what you had before wpal
@@ -28,7 +29,21 @@ That builds `wpal` into `~/.cargo/bin`. You need:
 - `git` and `curl` on `PATH` (Windows 10 and later, and macOS, ship `curl`)
 - For `apply` on KDE Plasma: `qdbus` and `kscreen-doctor`, which Plasma ships
 
-It's written and used on Linux with KDE Plasma. CI builds and tests it on macOS and Windows too, but only KDE gets its wallpaper set by `apply`; elsewhere, `apply` prepares folders you can point your desktop at.
+It's written and used on Linux with KDE Plasma. CI builds and tests it on macOS and Windows too, and it runs on Windows 11 in Windows Terminal, previews included. Only KDE gets its wallpaper set by `apply`; elsewhere, `apply` prepares folders you can point your desktop at.
+
+### On Windows
+
+In PowerShell:
+
+```powershell
+winget install Rustlang.Rustup Git.Git
+# open a new terminal, so PATH picks them up
+cargo install --git https://github.com/spakov/wallpaper-palette --locked
+wpal init
+wpal browse
+```
+
+rustup may ask to install the Visual Studio Build Tools, which Rust needs on Windows: say yes. The first build takes a few minutes. Use Windows Terminal: it shows real image previews (sixel), where other consoles get blocky ones.
 
 Config lives in `./palette.toml`, or in your config dir (`wpal paths`). `wpal init` writes a starter; [examples/palette.toml](examples/palette.toml) is a fuller example.
 
@@ -42,7 +57,7 @@ Previews use sixel (foot, WezTerm, …), kitty or iTerm2 graphics, and fall back
 | `^d` `^u` / `^f` `^b` (`PgDn` `PgUp`) | half / full page |
 | `space` | add/remove image in the current set and display |
 | `J` `K` | reorder it within the set (order for slideshows and `--names ordered`) |
-| `c` | crop frame: `hjkl` move, `HJKL` far, `0` center; any of `space` `enter` `esc` `c` leaves, keeping it |
+| `c` | crop frame: `hjkl` move, `HJKL` far, `0` center; `space` keeps it and adds the image to the set; `enter` `esc` `c` keep it and leave |
 | `o` | overlay: show the crop frame on every image |
 | `[` `]` / `S` | previous/next set / sets panel |
 | `n` / `r` / `D` | new / rename (and retag) / delete the current set |
@@ -51,6 +66,7 @@ Previews use sixel (foot, WezTerm, …), kitty or iTerm2 graphics, and fall back
 | `/` | filter by the current column; on `*` or `≈`, show only rows marked there. `esc` clears |
 | `s` / `u` | cycle source / show only the current set, in order |
 | `?` / `q` | all keys / quit (syncs if anything changed). `esc` never quits |
+| mouse | click a row to select it; the wheel scrolls the list, keeping the selection unless it would scroll out of sight |
 
 The list has columns:
 
@@ -59,13 +75,13 @@ The list has columns:
 | name | the file name: green if in the current set and display, yellow if in another set, gray if in none |
 | source | where it comes from |
 | size | pixels, colored by fit on the current display |
-| `*` | `*` in the current set and display (numbers with `u`, in order), `·` in another set; colored like the name |
-| `≈` | `≈` (red) looks like an image already in the current set, `~` looks like another image |
 | `@` | on the current display's wallpaper right now: the picture, or every image in its slideshow (Plasma doesn't say which slide is up). KDE Plasma only; elsewhere the column isn't there |
+| `≈` | `≈` (red) looks like an image already in the current set, `~` looks like another image |
+| `*` | `*` in the current set and display (numbers with `u`, in order), `·` in another set; colored like the name |
 
 The mark columns sit at the right edge, next to the preview, so they're in view while you look at the picture. `h` and `l` move between columns; the current one's title is highlighted, and a filtered one is underlined. You start on the name column, so `/` searches names unless you move. When the terminal is narrow, the list scrolls sideways to the column you're on; the mark columns always stay. When it's wide, the list grows to show every column, up to half the screen.
 
-The header shows the set and display, your position and the match count (`3/11 of 271` when filtered), any filters, and the source you're looking at (`source: all`, or one name; `s` cycles). The bottom line is a status bar: key reminders, as many as fit, and messages. A `*` under the preview means the image is in the current set and display. Browse reopens where you left off: set, display, selection, scroll, column and filters, saved per `palette.toml` in your state dir (`~/.local/state/wallpaper-palette/`). Fit is rated per display: green fits, yellow is acceptable (slight upscale, or ≤35% cropped, like 16:9 on an ultrawide), red is blurry (upscaled >1.5x) or heavily cropped. `sync` reports the yellow and red ones.
+The header shows the set and display, your position and the match count (`3/11 of 271` when filtered), any filters, and the source you're looking at (`source: all`, or one name; `s` cycles). The bottom line is a status bar: key reminders, as many as fit, and messages; while a filter hides rows, it says so, highlighted. `j` or `k` past either end of the list rings the terminal bell. Browse speaks Spanish (Mexico) when your locale is Spanish, for its keys, help and prompts so far; `WPAL_LANG=en` or `WPAL_LANG=es-MX` overrides that. Counts group their digits the local way (`1,234` or `1.234`). A `*` under the preview means the image is in the current set and display. Browse reopens where you left off: set, display, selection, scroll, column and filters, saved per `palette.toml` in your state dir (`~/.local/state/wallpaper-palette/`). Fit is rated per display: green fits, yellow is acceptable (slight upscale, or ≤35% cropped, like 16:9 on an ultrawide), red is blurry (upscaled >1.5x) or heavily cropped. `sync` reports the yellow and red ones.
 
 If the colors are hard to read in your terminal, use `--no-color` or set `NO_COLOR=1`. Then only bold and reverse video are used, and fit levels are spelled out (`(ok)`, `(bad)`). Previews still show the image.
 
@@ -76,7 +92,7 @@ Edits are written to `palette.toml` immediately and keep your comments.
 Repos often carry the same picture under different names, resized or re-encoded. `≈` flags ones that look like an image already in your set, `~` ones that look like any other image, and the preview names the image it looks like. Adding one anyway says so too.
 
 - Identical files are spotted from git's own file ids, before anything is downloaded.
-- Otherwise browse compares fingerprints: a 16x16 grayscale thumbnail per image, compared by correlation. Shrunk, re-encoded, recolored and slightly cropped copies match; different pictures in the same style don't.
+- Otherwise browse compares fingerprints: a 16x16 grayscale thumbnail per image, compared by correlation. Shrunk, re-encoded, recolored and slightly cropped copies match; different pictures in the same style don't. Flat images (solid colors) have no pattern to compare, so they match only other flat images of the same color.
 - Images in sets get a fingerprint in the background as browse starts. Every other image gets one when you first preview it, so `≈` marks fill in as you look around.
 - Fingerprints are cached in `prints.tsv` in the cache dir, by content, so they never go stale. Deleting the file only costs time.
 
@@ -117,7 +133,7 @@ tv = [0.5, 0.2]
 
 ### Crops
 
-Screens crop wallpaper from the center. To keep a different part, give the image a crop **anchor** for that display: `[x, y]` from `[0, 0]` (keep the top-left) to `[1, 1]` (bottom-right). Easiest from browse: `c` shows a frame (what's dimmed gets cut). Move it with `hjkl` (`HJKL` for big steps); any way out of crop mode keeps it, and `0` re-centers. Only the direction the image actually crops moves. `o` turns on the overlay: a frame on every image, so you can see what each display would cut while you pick.
+Screens crop wallpaper from the center. To keep a different part, give the image a crop **anchor** for that display: `[x, y]` from `[0, 0]` (keep the top-left) to `[1, 1]` (bottom-right). Easiest from browse: `c` shows a frame (what's dimmed gets cut). Move it with `hjkl` (`HJKL` for big steps); any way out of crop mode keeps it, `space` also adds the image to the set, and `0` re-centers. Only the direction the image actually crops moves. `o` turns on the overlay: a frame on every image, so you can see what each display would cut while you pick.
 
 Crops live in `[crops]`, as metadata about the image on each display, separate from sets. Removing an image from a set and adding it back keeps its crop, and every set showing it on that display uses the same one.
 
@@ -160,7 +176,7 @@ order = "random"   # or "set": your order from browse (J/K)
 
 - Names are shuffled (`3fa91c2e.jpg`), and there's no index file. Use `--names ordered` (or `[export] names = "ordered"`) for `01-name.jpg`.
 - Every image is re-encoded, which drops embedded metadata (EXIF: camera, author, GPS). JPEG stays JPEG (quality 90); everything else becomes lossless PNG.
-- `--email` shrinks each image to the smallest size that still covers its screen, saves JPEG (quality 85), and splits files into `part-1/`, `part-2/`… that each fit a 15 MB email, a safe floor for 2026 mail servers. Send one email per part.
+- `--email` shrinks each image to the smallest size that still covers its screen, saves JPEG (quality 85; an image that wasn't a JPEG stays PNG when that's smaller, as solid colors and flat art usually are), and splits files into `part-1/`, `part-2/`… that each fit a 15 MB email, a safe floor for 2026 mail servers. Send one email per part.
 - Images with an anchor are cut to the screen's shape. A span's images are cut into one piece per screen, in a folder per screen, with matching names. Other images stay whole.
 - `--display tv` exports one display. With several displays, each gets a subfolder.
 - The folder must be new or empty: with no marker file, wpal won't overwrite anything.
