@@ -524,18 +524,35 @@ impl Manifest {
     }
 
     /// Find a set by its name (tags optional), case-insensitive.
+    /// Find a set by name, narrowed by any tags given, case-insensitive:
+    /// "catppuccin mocha #home" picks "Catppuccin Mocha #home #dark" over
+    /// "Catppuccin Mocha #work #dark". Tags can come in any order.
     pub fn find_set(&self, query: &str) -> Result<(&String, &BTreeMap<String, Vec<ImageRef>>)> {
-        let want = parse_set_key(query).name.to_lowercase();
+        let q = parse_set_key(query);
+        let want = q.name.to_lowercase();
         // R101: iterators chain like shell pipes and compile down to plain loops.
         let hits: Vec<_> = self
             .sets
             .iter()
-            .filter(|(k, _)| parse_set_key(k).name.to_lowercase() == want)
+            .filter(|(k, _)| {
+                let set = parse_set_key(k);
+                set.name.to_lowercase() == want
+                    && q.tags
+                        .iter()
+                        .all(|t| set.tags.iter().any(|st| st.eq_ignore_ascii_case(t)))
+            })
             .collect();
         match hits.as_slice() {
             [one] => Ok(*one),
-            [] => bail!("no set named {query:?} (try `wpal sets`)"),
-            _ => bail!("{query:?} matches several sets; be more specific"),
+            [] => bail!("no set matches {query:?} (try `wpal sets`)"),
+            many => {
+                let names: Vec<&str> = many.iter().map(|(k, _)| k.as_str()).collect();
+                bail!(
+                    "{query:?} matches {} sets; add a tag to pick one:\n  {}",
+                    many.len(),
+                    names.join("\n  ")
+                )
+            }
         }
     }
 
@@ -637,6 +654,35 @@ desk = [0.25, 0]
         for b in bad {
             assert!(Manifest::parse(&format!("{base}{b}")).is_err(), "{b}");
         }
+    }
+
+    #[test]
+    fn find_set_narrows_by_tags() {
+        let m = Manifest::parse(
+            r#"
+[sets."Catppuccin Mocha #home #dark"]
+[sets."Catppuccin Mocha #work #dark"]
+[sets."Nord"]
+"#,
+        )
+        .unwrap();
+        let key = |q: &str| m.find_set(q).map(|(k, _)| k.clone());
+        assert_eq!(
+            key("catppuccin mocha #HOME").unwrap(),
+            "Catppuccin Mocha #home #dark"
+        );
+        assert_eq!(
+            key("Catppuccin Mocha #dark #work").unwrap(),
+            "Catppuccin Mocha #work #dark"
+        );
+        assert_eq!(key("nord").unwrap(), "Nord");
+        let err = key("Catppuccin Mocha #dark").unwrap_err().to_string();
+        assert!(
+            err.contains("matches 2 sets") && err.contains("#work #dark"),
+            "{err}"
+        );
+        assert!(key("Catppuccin Mocha #light").is_err());
+        assert!(key("Catppuccin").is_err()); // names match whole, not by prefix
     }
 
     #[test]
