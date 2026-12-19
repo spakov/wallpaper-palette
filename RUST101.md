@@ -2,6 +2,8 @@
 
 This project doubles as a Rust tour. Every lesson in the code is a comment starting with `R101:`.
 
+It's top-down, unlike most Rust tutorials: a whole working program first, the pieces explained where they're used. It assumes you already program in something else. For the ground-up version, read [the Rust book](https://doc.rust-lang.org/book/) alongside; [Rustlings](https://github.com/rust-lang/rustlings) is good practice for the syntax.
+
 ```sh
 grep -rn R101 src/
 ```
