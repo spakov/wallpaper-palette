@@ -16,6 +16,22 @@ wpal export "Nord" ~/out --email  # plain copies for sharing, split to fit email
 
 Sets are named `"Name #tag #tag"`. Where a command takes a set, give its name plus as many of its tags as it takes to pick one, in any order: `"Catppuccin Mocha #home"`. If several sets still match, wpal lists them.
 
+## Install
+
+```sh
+cargo install --git https://github.com/spakov/wallpaper-palette --locked
+```
+
+That builds `wpal` into `~/.cargo/bin`. You need:
+
+- Rust 1.90 or newer ([rustup.rs](https://rustup.rs))
+- `git` and `curl` on `PATH` (Windows 10 and later, and macOS, ship `curl`)
+- For `apply` on KDE Plasma: `qdbus` and `kscreen-doctor`, which Plasma ships
+
+It's written and used on Linux with KDE Plasma. CI builds and tests it on macOS and Windows too, but only KDE gets its wallpaper set by `apply`; elsewhere, `apply` prepares folders you can point your desktop at.
+
+Config lives in `./palette.toml`, or in your config dir (`wpal paths`). `wpal init` writes a starter; [examples/palette.toml](examples/palette.toml) is a fuller example.
+
 ## Browse
 
 Previews use sixel (foot, WezTerm, …), kitty or iTerm2 graphics, and fall back to colored half-blocks.
@@ -149,17 +165,21 @@ order = "random"   # or "set": your order from browse (J/K)
 - `--display tv` exports one display. With several displays, each gets a subfolder.
 - The folder must be new or empty: with no marker file, wpal won't overwrite anything.
 
-Config lives in `./palette.toml`, or in your config dir (`wpal paths`).
-
-Needs `git` and `curl` on `PATH`; `apply` on KDE uses `qdbus` and `kscreen-doctor`, which Plasma ships.
+Wallpapers belong to their artists. Since an export drops embedded credits, check each image's license before you share it, and credit the artist where you can.
 
 ## Building
 
 ```sh
 cargo build --release   # target/release/wpal
+cargo test
+cargo clippy --all-targets
 ```
 
-New to Rust? See [RUST101.md](RUST101.md).
+## Learning Rust with it
+
+This repo doubles as a Rust tour: comments starting with `R101:` explain the language where the code uses it, and [RUST101.md](RUST101.md) gives a reading order, the concepts, real gotchas from building it, and exercises.
+
+It's an unusual way in. Most people start with [the Rust book](https://doc.rust-lang.org/book/) and small exercises like [Rustlings](https://github.com/rust-lang/rustlings), building up from syntax. RUST101 goes the other way: read a complete program that does something real, and look things up as they come. That suits you if you already program in another language and learn best from real code. Keep the book open alongside it for the why; if you're new to programming itself, start with the book.
 
 ## License
 
