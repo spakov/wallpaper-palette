@@ -13,6 +13,8 @@ wpal apply --restore            # back to what you had before wpal
 wpal export "Nord" ~/out --email  # plain copies for sharing, split to fit emails
 ```
 
+Sets are named `"Name #tag #tag"`. Where a command takes a set, give its name plus as many of its tags as it takes to pick one, in any order: `"Catppuccin Mocha #home"`. If several sets still match, wpal lists them.
+
 ## Browse
 
 Previews use sixel (foot, WezTerm, …), kitty or iTerm2 graphics, and fall back to colored half-blocks.
