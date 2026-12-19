@@ -3,10 +3,12 @@
 //! Git and downloads use the system `git` and `curl`: smaller binary, and
 //! your existing proxy/auth/ssh config just works.
 
+use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, bail, ensure};
 use sha2::{Digest, Sha256};
@@ -107,6 +109,18 @@ impl Cache {
 
     /// Every image in a source, as paths relative to the source root.
     pub fn list(&self, name: &str, src: &Source) -> Result<Vec<String>> {
+        Ok(self
+            .listing(name, src)?
+            .into_iter()
+            .map(|(p, _)| p)
+            .collect())
+    }
+
+    /// Every image with a content id: `git:<blob id>` for git, which names
+    /// the bytes themselves (identical files share it, across repos too, and
+    /// we get it without downloading anything); for files, the path, size
+    /// and modification time, which change whenever the file does.
+    pub fn listing(&self, name: &str, src: &Source) -> Result<Vec<(String, String)>> {
         let root = self.source_root(name, src);
         ensure!(
             root.exists(),
@@ -116,19 +130,87 @@ impl Cache {
         // R101: `if let` is a one-armed `match`.
         if let Source::Git(g) = src {
             // Only trees are fetched, so list from git, not from disk.
-            let mut args = vec!["ls-tree", "-r", "--name-only", "-z", "HEAD", "--"];
+            // Each entry is "<mode> blob <id>\t<path>".
+            let mut args = vec!["ls-tree", "-r", "-z", "HEAD", "--"];
             args.extend(g.paths.iter().map(|p| p.trim_matches('/')));
             out = git(&root, &args)?
                 .split('\0')
-                .filter(|p| is_image(Path::new(p)))
-                .map(String::from)
+                .filter_map(|entry| {
+                    let (meta, path) = entry.split_once('\t')?;
+                    let id = meta.rsplit(' ').next()?;
+                    is_image(Path::new(path)).then(|| (path.to_string(), format!("git:{id}")))
+                })
                 .collect();
         } else {
-            walk(&root, &root, &mut out)?;
+            let mut paths = Vec::new();
+            walk(&root, &root, &mut paths)?;
+            for rel in paths {
+                let meta = fs::metadata(root.join(&rel))?;
+                let modified = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map_or(0, |d| d.as_nanos());
+                let id = format!("file:{name}:{rel}:{}:{modified}", meta.len());
+                out.push((rel, id));
+            }
         }
         out.sort();
         Ok(out)
     }
+}
+
+/// Which of these git blob ids aren't downloaded yet. Asks git with lazy
+/// fetching off, so the question itself never downloads anything.
+pub fn missing_blobs(repo: &Path, ids: &[&str]) -> Result<HashSet<String>> {
+    let mut child = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["cat-file", "--batch-check"])
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("running git")?;
+    // R101: write stdin from another thread, or a big list deadlocks: git
+    // fills its stdout pipe while we're still blocked writing to its stdin.
+    let mut stdin = child.stdin.take().context("git stdin")?;
+    let input: String = ids.iter().map(|id| format!("{id}\n")).collect();
+    let writer = std::thread::spawn(move || stdin.write_all(input.as_bytes()));
+    let out = child.wait_with_output()?;
+    writer
+        .join()
+        .map_err(|_| anyhow::anyhow!("writer thread panicked"))??;
+    // Each line is "<id> blob <size>" or "<id> missing".
+    Ok(String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| l.strip_suffix(" missing"))
+        .map(String::from)
+        .collect())
+}
+
+/// Download these blobs in batches, the way git itself fills in a partial
+/// clone. `progress` hears how many are done.
+pub fn fetch_blobs(repo: &Path, ids: &[&str], mut progress: impl FnMut(usize)) -> Result<()> {
+    let mut done = 0;
+    for batch in ids.chunks(100) {
+        let mut args = vec![
+            "-c",
+            "fetch.negotiationAlgorithm=noop",
+            "fetch",
+            "-q",
+            "--no-tags",
+            "--no-write-fetch-head",
+            "--filter=blob:none",
+            "origin",
+        ];
+        args.extend(batch);
+        git(repo, &args)?;
+        done += batch.len();
+        progress(done);
+    }
+    Ok(())
 }
 
 /// Owned instructions for reading an image. Owned (no borrows) so it can be

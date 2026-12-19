@@ -128,6 +128,48 @@ pub fn encode_like(
     }
 }
 
+/// What an image looks like, in 256 bytes: a 16x16 grayscale thumbnail.
+/// Resized, re-encoded or recolored copies of a picture keep the same
+/// pattern of light and dark, so their thumbnails rise and fall together.
+pub type Print = [u8; 256];
+
+pub fn fingerprint(img: &DynamicImage) -> Print {
+    // A cheap box-filter thumbnail first, so huge images don't cost the
+    // smooth filter's full price. Both steps keep enough to compare.
+    let g = img
+        .thumbnail(256, 256)
+        .resize_exact(16, 16, FilterType::Triangle)
+        .to_luma8();
+    let mut out = [0; 256];
+    out.copy_from_slice(g.as_raw());
+    out
+}
+
+/// How alike two prints are, from 1.0 (same) down to -1.0 (negative).
+/// Correlation compares the *pattern*, not the brightness, so a lighter or
+/// darker copy still scores near 1.0, and two different dark pictures don't
+/// look alike just because both are mostly dark.
+pub fn similarity(a: &Print, b: &Print) -> f64 {
+    let mean = |p: &Print| p.iter().map(|&v| f64::from(v)).sum::<f64>() / 256.0;
+    let (ma, mb) = (mean(a), mean(b));
+    let (mut ab, mut aa, mut bb) = (0.0, 0.0, 0.0);
+    // R101: `zip` walks two iterators in step, like Python's zip.
+    for (&x, &y) in a.iter().zip(b) {
+        let (dx, dy) = (f64::from(x) - ma, f64::from(y) - mb);
+        ab += dx * dy;
+        aa += dx * dx;
+        bb += dy * dy;
+    }
+    // A flat image has no pattern to correlate: only its shade can match.
+    if aa < 1.0 || bb < 1.0 {
+        return if (ma - mb).abs() < 8.0 { 1.0 } else { 0.0 };
+    }
+    ab / (aa * bb).sqrt()
+}
+
+/// Close enough to call them the same picture.
+pub const ALIKE: f64 = 0.95;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -171,5 +213,48 @@ mod tests {
             })
             .is_err()
         );
+    }
+
+    /// A test picture: diagonal stripes, with a blob whose place sets it apart.
+    fn picture(w: u32, h: u32, blob_x: f64) -> DynamicImage {
+        DynamicImage::ImageRgb8(image::RgbImage::from_fn(w, h, |x, y| {
+            let (fx, fy) = (f64::from(x) / f64::from(w), f64::from(y) / f64::from(h));
+            let stripes = ((fx * 3.0 + fy * 2.0) * 6.0).sin() * 60.0 + 100.0;
+            let blob = if (fx - blob_x).hypot(fy - 0.5) < 0.15 {
+                90.0
+            } else {
+                0.0
+            };
+            let v = (stripes + blob) as u8;
+            image::Rgb([v, v / 2, 255 - v])
+        }))
+    }
+
+    #[test]
+    fn copies_look_alike_and_different_pictures_dont() {
+        let a = picture(1600, 900, 0.3);
+        let print = fingerprint(&a);
+        // Shrunk and re-encoded: the classic duplicate.
+        let small = a.resize(800, 450, FilterType::Triangle);
+        let copy = image::load_from_memory(&jpeg(&small, 60).unwrap()).unwrap();
+        assert!(similarity(&print, &fingerprint(&copy)) >= ALIKE);
+        // Recolored: same pattern of light and dark.
+        assert!(similarity(&print, &fingerprint(&a.huerotate(90).brighten(20))) >= ALIKE);
+        // Same style, different composition.
+        let other = picture(1600, 900, 0.7);
+        assert!(similarity(&print, &fingerprint(&other)) < ALIKE);
+    }
+
+    #[test]
+    fn flat_images_compare_by_shade() {
+        let gray = |v| {
+            fingerprint(&DynamicImage::ImageLuma8(image::GrayImage::from_pixel(
+                64,
+                64,
+                image::Luma([v]),
+            )))
+        };
+        assert!(similarity(&gray(30), &gray(32)) >= ALIKE);
+        assert!(similarity(&gray(30), &gray(200)) < ALIKE);
     }
 }

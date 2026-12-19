@@ -6,7 +6,7 @@ This project doubles as a Rust tour. Every lesson in the code is a comment start
 grep -rn R101 src/
 ```
 
-Read the files in this order: `main.rs` → `manifest.rs` → `lock.rs` → `sources.rs` → `export.rs`. Then for step 2: `edit.rs` → `browse.rs`. Step 3: `applied.rs` → `kde.rs` → `export.rs`. Crops and spans: `crop.rs` (pure geometry; read its tests first) → `imaging.rs` → `draw_frame` in `browse.rs`.
+Read the files in this order: `main.rs` → `manifest.rs` → `lock.rs` → `sources.rs` → `export.rs`. Then for step 2: `edit.rs` → `browse.rs`. Step 3: `applied.rs` → `kde.rs` → `export.rs`. Crops and spans: `crop.rs` (pure geometry; read its tests first) → `imaging.rs` → `draw_frame` in `browse.rs`. Duplicates: `fingerprint` and `similarity` in `imaging.rs` → `prints.rs` → `refresh_twins` and `spawn_printer` in `browse.rs` → `dupes.rs` (a union-find, and a progress counter shared by threads).
 
 ## The vibe, in one paragraph
 
@@ -66,6 +66,8 @@ That single rule rules out data races and dangling pointers at compile time. See
 
 **Generics and closures.** `App::apply<T>(f: impl FnOnce(&mut DocumentMut) -> Result<T>)` takes *any* edit function. It does the clone/validate/write dance once, and every edit (toggle, new set) reuses it.
 
+**Bits of arithmetic, no crate.** `imaging::similarity` is the Pearson correlation in a dozen lines: `zip` walks two arrays in step, and `f64::from(u8)` widens without a cast that could silently truncate. The first attempt was a 64-bit "difference hash" compared with XOR and `count_ones`. It mistook different dark pictures for each other, so measure before you trust a clever trick.
+
 **Structs that borrow.** `App<'a>` holds `&'a Path` and `&'a Cache` instead of owning copies. The lifetime says the App can't outlive them.
 
 **Tests live beside code.** `#[cfg(test)] mod tests` at the bottom of `manifest.rs` and `sources.rs`.
@@ -94,3 +96,4 @@ That single rule rules out data races and dangling pointers at compile time. See
 6. **TUI feature.** In `browse.rs`, make `x` remove the selected image from *every* set. Start from `edit::toggle` and the `membership` function.
 7. **Concurrency.** Make the preview worker prefetch the *next* image after finishing the current one. Where does the request queue live, and who owns it?
 8. **Pixels.** In `draw_frame` (`browse.rs`), make the outline use a dashed line, or the accent color. Run `cargo test frame` to keep the existing test passing (or update it on purpose).
+9. **Measure it.** Write a `#[test] #[ignore]` in `imaging.rs` that fingerprints every image in a folder (from an env var) and prints the ten most similar pairs. Run it with `cargo test --release -- --ignored --nocapture`. Is `ALIKE = 0.95` right for your images?

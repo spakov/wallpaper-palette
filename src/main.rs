@@ -15,6 +15,7 @@ macro_rules! say {
 mod applied;
 mod browse;
 mod crop;
+mod dupes;
 mod edit;
 mod export;
 mod fit;
@@ -22,6 +23,7 @@ mod imaging;
 mod kde;
 mod lock;
 mod manifest;
+mod prints;
 mod sources;
 mod state;
 
@@ -108,6 +110,15 @@ enum Cmd {
         #[arg(short, long, value_enum)]
         names: Option<export::Naming>,
     },
+    /// Find the same picture in several places: renamed, resized, re-encoded
+    Dupes {
+        /// Also download images that aren't on disk yet (they stay in the cache)
+        #[arg(short, long)]
+        fetch: bool,
+        /// How alike counts as the same picture, 0 to 1
+        #[arg(long, default_value_t = imaging::ALIKE)]
+        alike: f64,
+    },
     /// Show where things live
     Paths,
 }
@@ -168,6 +179,10 @@ fn run() -> Result<()> {
                 sync(&m, &cache, &lock_path, false, &[], color)?;
             }
             Ok(())
+        }
+        Cmd::Dupes { fetch, alike } => {
+            let m = Manifest::load(&config)?;
+            dupes::run(&m, &cache, fetch, alike)
         }
         Cmd::Sets { tag } => {
             let m = Manifest::load(&config)?;

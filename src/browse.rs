@@ -4,7 +4,7 @@
 //! and colored half-blocks when it doesn't. Decoding happens on a worker
 //! thread, so holding `j` never freezes the UI.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -31,7 +31,9 @@ use toml_edit::DocumentMut;
 use crate::crop::{self, Anchor};
 use crate::edit;
 use crate::fit::{Fit, Level};
+use crate::imaging::{self, Print};
 use crate::manifest::{ImageRef, Manifest};
+use crate::prints::Prints;
 use crate::sources::{Cache, Load};
 
 /// Every style the UI uses, in one place, so there's a no-color variant.
@@ -120,6 +122,8 @@ pub fn run(config: &Path, cache: &Cache, color: bool) -> Result<bool> {
             // Losing the state is harmless, so a failed save isn't an error.
             let _ = app.snapshot().save(p);
         }
+        // Fingerprints are a cache too: losing them only costs time.
+        let _ = app.prints.save();
         Ok(app.dirty)
     });
     ratatui::restore();
@@ -141,14 +145,21 @@ struct Key {
 
 struct Request {
     key: Key,
+    /// Content id, for the fingerprint learned while decoding.
+    content: String,
     load: Load,
     area: Size,
     frame: Option<(crop::Layout, Anchor)>,
 }
 
+/// (content id, fingerprint, pixel size).
+type Printed = (String, Print, (u32, u32));
+
 struct Response {
     key: Key,
     result: Result<Thumb, String>,
+    /// Set when the image was decoded afresh.
+    print: Option<Printed>,
 }
 
 struct Thumb {
@@ -173,11 +184,19 @@ fn spawn_worker(picker: Picker) -> (Sender<Request>, Receiver<Response>) {
             while let Ok(newer) = req_rx.try_recv() {
                 req = newer;
             }
-            let result = render(&picker, &req, &mut last).map_err(|e| format!("{e:#}"));
+            // R101: a `match` that splits one Result into two values.
+            let (result, print) = match render(&picker, &req, &mut last) {
+                Ok((thumb, print)) => {
+                    let dims = thumb.dims;
+                    (Ok(thumb), print.map(|p| (req.content, p, dims)))
+                }
+                Err(e) => (Err(format!("{e:#}")), None),
+            };
             if res_tx
                 .send(Response {
                     key: req.key,
                     result,
+                    print,
                 })
                 .is_err()
             {
@@ -196,13 +215,21 @@ struct Decoded {
     small: DynamicImage,
 }
 
-fn render(picker: &Picker, req: &Request, last: &mut Option<Decoded>) -> Result<Thumb> {
+/// Draw a preview. Also returns the image's fingerprint, if it had to be
+/// decoded: the full image is in hand then, so it costs next to nothing.
+fn render(
+    picker: &Picker,
+    req: &Request,
+    last: &mut Option<Decoded>,
+) -> Result<(Thumb, Option<Print>)> {
     let reuse = last
         .as_ref()
         .is_some_and(|d| d.id == req.key.id && d.area == req.area);
+    let mut print = None;
     if !reuse {
         let bytes = req.load.read()?;
         let img = image::load_from_memory(&bytes).context("can't decode this format")?;
+        print = Some(imaging::fingerprint(&img));
         let dims = (img.width(), img.height());
         // Downscale with a smooth filter first; the widget's own resize is nearest-neighbor.
         let font = picker.font_size();
@@ -226,10 +253,37 @@ fn render(picker: &Picker, req: &Request, last: &mut Option<Decoded>) -> Result<
         None => d.small.clone(),
     };
     let protocol = picker.new_protocol(img, req.area, Resize::Fit(None))?;
-    Ok(Thumb {
-        protocol,
-        dims: d.dims,
-    })
+    Ok((
+        Thumb {
+            protocol,
+            dims: d.dims,
+        },
+        print,
+    ))
+}
+
+/// Fingerprint images in the background, one at a time, and send each
+/// back as it's done. Used for images in sets, which `sync` has already
+/// fetched, so this never downloads anything.
+fn spawn_printer(jobs: Vec<(String, Load)>, tx: Sender<Printed>) {
+    thread::spawn(move || {
+        for (content, load) in jobs {
+            // One unreadable image shouldn't stop the rest.
+            let Ok(img) = load
+                .read()
+                .and_then(|b| image::load_from_memory(&b).map_err(Into::into))
+            else {
+                continue;
+            };
+            let dims = (img.width(), img.height());
+            if tx
+                .send((content, imaging::fingerprint(&img), dims))
+                .is_err()
+            {
+                break; // browse has quit
+            }
+        }
+    });
 }
 
 /// A span can always be cut; one screen only if the image's shape differs.
@@ -274,6 +328,8 @@ fn draw_frame(img: &DynamicImage, layout: &crop::Layout, anchor: Anchor) -> Dyna
 struct Item {
     img: ImageRef,
     id: String,
+    /// What the bytes are, as `Cache::listing` names them.
+    content: String,
     name: String,
     dir: String,
 }
@@ -356,6 +412,13 @@ struct App<'a> {
     requested: Option<Key>,
     /// The anchor being adjusted in crop mode, not yet saved.
     crop: Anchor,
+    /// Item index by id (`source:path`).
+    index: HashMap<String, usize>,
+    prints: Prints,
+    prints_rx: Receiver<Printed>,
+    /// Items that look like an image in the current set and display: item
+    /// index -> that image's item index.
+    twins: HashMap<usize, usize>,
     tx: Sender<Request>,
     rx: Receiver<Response>,
     t: Theme,
@@ -371,6 +434,7 @@ impl<'a> App<'a> {
         t: Theme,
     ) -> Result<Self> {
         let (tx, rx) = spawn_worker(picker);
+        let (prints_tx, prints_rx) = mpsc::channel();
         let mut app = App {
             config,
             cache,
@@ -396,11 +460,16 @@ impl<'a> App<'a> {
             failed: None,
             requested: None,
             crop: Anchor::CENTER,
+            index: HashMap::new(),
+            prints: Prints::load(&cache.root),
+            prints_rx,
+            twins: HashMap::new(),
             tx,
             rx,
             t,
         };
         app.load_items();
+        spawn_printer(app.unprinted_set_images(), prints_tx);
         app.refresh_view();
         Ok(app)
     }
@@ -408,11 +477,11 @@ impl<'a> App<'a> {
     fn load_items(&mut self) {
         let mut missing = Vec::new();
         for (name, src) in &self.m.sources {
-            let Ok(paths) = self.cache.list(name, src) else {
+            let Ok(listing) = self.cache.listing(name, src) else {
                 missing.push(name.as_str());
                 continue;
             };
-            for rel in paths {
+            for (rel, content) in listing {
                 let (dir, file) = rel.rsplit_once('/').unwrap_or(("", &rel));
                 self.items.push(Item {
                     img: ImageRef {
@@ -420,6 +489,7 @@ impl<'a> App<'a> {
                         path: rel.clone(),
                     },
                     id: format!("{name}:{rel}"),
+                    content,
                     name: file.to_string(),
                     dir: if dir.is_empty() {
                         format!("{name}:")
@@ -432,6 +502,50 @@ impl<'a> App<'a> {
         if !missing.is_empty() {
             self.status = format!("not fetched: {} (run wpal sync)", missing.join(", "));
         }
+        self.index = (self.items.iter().enumerate())
+            .map(|(i, it)| (it.id.clone(), i))
+            .collect();
+    }
+
+    /// Images in any set that have no fingerprint yet, once each.
+    fn unprinted_set_images(&self) -> Vec<(String, Load)> {
+        let mut seen = std::collections::HashSet::new();
+        (self.m.referenced_images().iter())
+            .filter_map(|img| self.index.get(&img.to_string()))
+            .map(|&i| &self.items[i])
+            // R101: `HashSet::insert` returns false if it was already there.
+            .filter(|it| !self.prints.has(&it.content) && seen.insert(it.content.clone()))
+            .map(|it| {
+                let load = self.cache.loader(&it.img, &self.m.sources[&it.img.source]);
+                (it.content.clone(), load)
+            })
+            .collect()
+    }
+
+    /// Which items look like an image in the current set and display.
+    /// Identical bytes always count; otherwise both need a fingerprint,
+    /// which appears once an image has been previewed (or is in a set).
+    fn refresh_twins(&mut self) {
+        let target: Vec<usize> = (self.target().iter())
+            .filter_map(|img| self.index.get(&img.to_string()).copied())
+            .collect();
+        let mut twins = HashMap::new();
+        for (i, it) in self.items.iter().enumerate() {
+            let print = self.prints.get(&it.content);
+            // R101: `find` stops at the first match, like a loop with `break`.
+            let twin = target.iter().copied().find(|&t| {
+                let other = &self.items[t];
+                t != i
+                    && (other.content == it.content
+                        || print
+                            .zip(self.prints.get(&other.content))
+                            .is_some_and(|(a, b)| imaging::similarity(a, b) >= imaging::ALIKE))
+            });
+            if let Some(t) = twin {
+                twins.insert(i, t);
+            }
+        }
+        self.twins = twins;
     }
 
     // --- current selections ---
@@ -445,8 +559,17 @@ impl<'a> App<'a> {
     }
 
     fn selected(&self) -> Option<&Item> {
-        let i = *self.view.get(self.list.selected()?)?;
-        self.items.get(i)
+        self.items.get(self.selected_index()?)
+    }
+
+    fn selected_index(&self) -> Option<usize> {
+        self.view.get(self.list.selected()?).copied()
+    }
+
+    /// The image in this set that the selected one looks like, if any.
+    fn selected_twin(&self) -> Option<&Item> {
+        let t = self.twins.get(&self.selected_index()?)?;
+        self.items.get(*t)
     }
 
     /// Images in the current set on the current display, in order.
@@ -487,6 +610,9 @@ impl<'a> App<'a> {
         } else {
             Some(pos)
         });
+        // The set or display may have changed, and with it what "in this
+        // set" means.
+        self.refresh_twins();
     }
 
     // --- state between sessions ---
@@ -560,8 +686,12 @@ impl<'a> App<'a> {
             self.status = "no set yet: press n".into();
             return;
         };
+        let twin = self.selected_twin().map(|t| t.id.clone());
         self.status = match self.apply(|doc| edit::toggle(doc, &set, &display, &id)) {
-            Ok(true) => format!("+ {id}"),
+            Ok(true) => match twin {
+                Some(t) => format!("+ {id}, but it looks like {t}, already in this set"),
+                None => format!("+ {id}"),
+            },
             Ok(false) => format!("- {id}"),
             Err(e) => format!("{e:#}"),
         };
@@ -679,6 +809,7 @@ impl<'a> App<'a> {
         let frame = self.frame().map(|(_, l, a)| (l, a));
         let _ = self.tx.send(Request {
             key: key.clone(),
+            content: item.content.clone(),
             load,
             area,
             frame,
@@ -686,11 +817,27 @@ impl<'a> App<'a> {
         self.requested = Some(key);
     }
 
+    /// Take fingerprints from the background printer.
+    fn receive_prints(&mut self) {
+        let mut any = false;
+        while let Ok((content, print, dims)) = self.prints_rx.try_recv() {
+            self.prints.insert(content, print, dims);
+            any = true;
+        }
+        if any {
+            self.refresh_twins();
+        }
+    }
+
     /// Take finished previews. Returns true if any arrived.
     fn receive(&mut self) -> bool {
         let mut any = false;
         while let Ok(res) = self.rx.try_recv() {
             any = true;
+            if let Some((content, print, dims)) = res.print {
+                self.prints.insert(content, print, dims);
+                self.refresh_twins();
+            }
             match res.result {
                 Ok(thumb) => {
                     self.thumbs.push_back((res.key, thumb));
@@ -712,6 +859,7 @@ impl<'a> App<'a> {
             let a = areas(Rect::new(0, 0, size.width, size.height));
             self.list_height = a.list.height;
             self.request_preview(a.image);
+            self.receive_prints();
             if self.receive() {
                 // Graphics protocols draw outside ratatui's cell grid; a full
                 // repaint clears leftovers from the previous image.
@@ -1097,6 +1245,10 @@ impl<'a> App<'a> {
             ("space", "add/remove in set + display"),
             ("J K", "reorder within set"),
             (
+                "* · ≈",
+                "marks: in set / in another / looks like one in set",
+            ),
+            (
                 "c",
                 "crop frame: hjkl move (HJKL far), 0 center, space done",
             ),
@@ -1179,6 +1331,9 @@ impl<'a> App<'a> {
                     Span::styled(format!("{:>2} ", n + 1), self.t.accent.patch(self.t.member))
                 } else if pos.is_some() {
                     Span::styled("* ", self.t.accent.patch(self.t.member))
+                } else if self.twins.contains_key(&i) {
+                    // U+2248 is in Monofur and most coding fonts.
+                    Span::styled("≈ ", self.t.ok)
                 } else if used.contains(&it.img) {
                     Span::raw("· ").style(self.t.dim)
                 } else {
@@ -1249,7 +1404,7 @@ impl<'a> App<'a> {
                     Span::raw(item.id.as_str()).style(self.t.dim),
                 ]),
                 self.fit_line(w, h),
-                self.membership(&item.img),
+                self.membership(&item.img, self.selected_twin()),
             ];
             f.render_widget(Paragraph::new(lines), info);
         } else {
@@ -1287,7 +1442,11 @@ impl<'a> App<'a> {
     }
 
     /// "Nord: main · Catppuccin Mocha: tv"
-    fn membership(&self, img: &ImageRef) -> Line<'_> {
+    fn membership(&self, img: &ImageRef, twin: Option<&Item>) -> Line<'_> {
+        let mut spans = Vec::new();
+        if let Some(t) = twin {
+            spans.push(Span::styled(format!("≈ looks like {}  ", t.id), self.t.ok));
+        }
         let mut parts = Vec::new();
         for (key, displays) in &self.m.sets {
             for (d, imgs) in displays {
@@ -1296,7 +1455,8 @@ impl<'a> App<'a> {
                 }
             }
         }
-        Line::raw(parts.join(" · ")).style(self.t.dim)
+        spans.push(Span::raw(parts.join(" · ")).style(self.t.dim));
+        Line::from(spans)
     }
 
     fn footer(&self) -> Line<'_> {

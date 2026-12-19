@@ -8,6 +8,7 @@ wpal sync                       # fetch sources, pin them in palette.lock
 wpal browse                     # pick images for sets, with previews (alias: b)
 wpal ls                         # list what's available (* = in a set)
 wpal sets -t dark               # sets tagged #dark
+wpal dupes                      # the same picture in several places
 wpal apply "Catppuccin Mocha"   # make it your wallpaper (KDE Plasma)
 wpal apply --restore            # back to what you had before wpal
 wpal export "Nord" ~/out --email  # plain copies for sharing, split to fit emails
@@ -38,7 +39,26 @@ The top center shows your position and the match count (`3/11 of 271` when filte
 
 If the colors are hard to read in your terminal, use `--no-color` or set `NO_COLOR=1`. Then only bold and reverse video are used, and fit levels are spelled out (`(ok)`, `(bad)`). Previews still show the image.
 
-In the list, `*` and **bold** = in the current set and display, `·` = used in another set; with `u`, numbers show the order. Edits are written to `palette.toml` immediately and keep your comments.
+In the list, `*` and **bold** = in the current set and display, `·` = used in another set, `≈` = looks like an image already in the current set; with `u`, numbers show the order. Edits are written to `palette.toml` immediately and keep your comments.
+
+### Duplicates
+
+Repos often carry the same picture under different names, resized or re-encoded. `≈` flags these, and the preview names the image it looks like. Adding one anyway says so too.
+
+- Identical files are spotted from git's own file ids, before anything is downloaded.
+- Otherwise browse compares fingerprints: a 16x16 grayscale thumbnail per image, compared by correlation. Shrunk, re-encoded, recolored and slightly cropped copies match; different pictures in the same style don't.
+- Images in sets get a fingerprint in the background as browse starts. Every other image gets one when you first preview it, so `≈` marks fill in as you look around.
+- Fingerprints are cached in `prints.tsv` in the cache dir, by content, so they never go stale. Deleting the file only costs time.
+
+`wpal dupes` checks every source at once and lists the groups, largest copy first:
+
+```
+  3840x2160         wallpkgs:wallpapers/catppuccin/catppuccin-01.png
+* 3840x2160  0.996  wallpkgs:wallpapers/catppuccin/catppuccin-vibrant-gate.png  (Catppuccin Mocha #home #dark: main)
+  1920x1080   same  orangci:vibrant-gate.jpg
+```
+
+`*` = in a set; the number is how alike it is to the first (1 = identical; `same` = the very same file). It compares what's on disk. Git sources only hold the images your sets use and the ones you've previewed, so it reports how many it skipped; `--fetch` downloads those too, and they stay in the cache. `--alike 0.9` loosens the match.
 
 ## palette.toml
 
