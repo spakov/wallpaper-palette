@@ -30,7 +30,10 @@ pub struct Saved {
     pub filter_column: Option<String>,
     pub marked: Option<String>,
     pub used_only: bool,
+    /// Crop frames on every image (`o` once).
     pub overlay: bool,
+    /// Every image as its screen shows it (`o` twice).
+    pub as_shown: bool,
 }
 
 /// Where the state for this config lives. Keyed by the config's real path,

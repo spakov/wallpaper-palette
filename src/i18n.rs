@@ -94,7 +94,8 @@ fn es(en: &str) -> Option<&'static str> {
         // Status bar hints.
         "add/remove" => "agregar/quitar",
         "crop" => "recortar",
-        "overlay" => "marcos",
+        "view" => "vista",
+        "hide" => "ocultar",
         "set" => "colección",
         "sets" => "colecciones",
         "display" => "pantalla",
@@ -124,7 +125,9 @@ fn es(en: &str) -> Option<&'static str> {
         "previous/next set" => "colección anterior/siguiente",
         "sets panel" => "panel de colecciones",
         "new / rename+retag / delete set" => "nueva / renombrar+etiquetar / borrar colección",
-        "overlay: crop frame on every image" => "marcos: el recorte en cada imagen",
+        "view: crop frames on every image, then as screens show it, then off" => {
+            "vista: marcos de recorte en cada imagen, luego como la muestra la pantalla, luego nada"
+        }
         "next display" => "siguiente pantalla",
         "cycle source" => "cambiar fuente",
         "only this set (in order)" => "solo esta colección (en orden)",
@@ -143,6 +146,8 @@ fn es(en: &str) -> Option<&'static str> {
         "source: " => "fuente: ",
         "all" => "todas",
         "in set" => "en colección",
+        "frames" => "marcos",
+        "as shown" => "como se ve",
         " of " => " de ",
         "loading" => "cargando",
         "new set: " => "nueva colección: ",
@@ -158,6 +163,16 @@ fn es(en: &str) -> Option<&'static str> {
         "fits exactly: nothing to crop" => "cabe exacto: nada que recortar",
         "no set yet: press n" => "aún no hay colecciones: presiona n",
         "not in this set" => "no está en esta colección",
+        "in a set: remove it from every set first" => {
+            "está en una colección: quítala de todas primero"
+        }
+        "hidden:" => "oculta:",
+        "hide " => "¿ocultar ",
+        "? enter hides, esc cancels" => "? enter la oculta, esc cancela",
+        "   (to unhide: wpal config)" => "   (para mostrarla otra vez: wpal config)",
+        "hide this image (listed in palette.toml's [hidden])" => {
+            "ocultar esta imagen (queda en [hidden] de palette.toml)"
+        }
         _ => return None,
     })
 }

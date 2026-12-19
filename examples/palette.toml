@@ -47,3 +47,8 @@ tv = [0.5, 0.3]
 # `wpal export`: file names, "shuffle" (default) or "ordered". Override with `--names`.
 # [export]
 # names = "ordered"
+
+# Images you never want to see: browse, `ls` and `dupes` skip them. Browse's
+# `x` adds to this list; delete a line to bring an image back.
+# [hidden]
+# images = ["wallpkgs:wallpapers/nord/nord-ugly.png"]

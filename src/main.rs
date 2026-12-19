@@ -110,6 +110,10 @@ enum Cmd {
         /// Only this display's images
         #[arg(short, long)]
         display: Option<String>,
+        /// Keep images whole instead of cut to the display's shape (for
+        /// screens you don't know; spans are still cut)
+        #[arg(short, long)]
+        whole: bool,
         /// File naming (default: `[export] names` in palette.toml, else shuffle)
         #[arg(short, long, value_enum)]
         names: Option<export::Naming>,
@@ -249,6 +253,7 @@ fn run() -> Result<()> {
             dir,
             email,
             display,
+            whole,
             names,
         } => {
             let m = Manifest::load(&config)?;
@@ -258,6 +263,7 @@ fn run() -> Result<()> {
             let lock = Lock::load(&lock_path)?;
             let opts = export::Options {
                 email,
+                whole,
                 display,
                 names: names.unwrap_or(m.export.names),
             };
@@ -440,9 +446,15 @@ fn sync(
         for (display, imgs) in displays {
             for img in imgs {
                 let path = cache.resolve(img, &m.sources[&img.source]);
-                let Some(fit) = fit::Fit::of_file(&path, m.displays[display].size) else {
+                let Some(mut fit) = fit::Fit::of_file(&path, m.displays[display].size) else {
                     continue;
                 };
+                // Only decode the ones we'd warn about: a solid color fits anything.
+                if fit.level != fit::Level::Good
+                    && imaging::decode(&path).is_ok_and(|(i, _)| imaging::fingerprint(&i).is_flat())
+                {
+                    fit = fit.flat();
+                }
                 let (word, ansi) = match fit.level {
                     fit::Level::Good => continue,
                     fit::Level::Ok => ("ok ", "33"),
@@ -484,6 +496,9 @@ fn ls(m: &Manifest, cache: &Cache, only: Option<&str>, long: bool) -> Result<()>
         let root = cache.source_root(name, src);
         for rel in cache.list(name, src)? {
             let id = format!("{name}:{rel}");
+            if m.hidden.iter().any(|h| h.to_string() == id) {
+                continue;
+            }
             let mark = if used.contains(&id) { '*' } else { ' ' };
             if long {
                 let size = imagesize::size(root.join(&rel))

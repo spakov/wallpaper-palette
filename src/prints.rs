@@ -2,7 +2,6 @@
 //! images are the same picture (see `imaging::fingerprint`).
 //!
 //! Kept in the cache dir as `prints.tsv`, one "content id, hex, WxH" line
-//! (the hex is the shade pattern, then the average color)
 //! per image. Keyed by content id (`sources::Cache::listing`), never by name, so
 //! an entry can't go stale: changed bytes get a new id. Losing it is harmless;
 //! browse fills it in again as you look around.
@@ -98,7 +97,7 @@ fn to_hex(p: &Print) -> String {
     s
 }
 
-/// Lines from before prints had a color are the wrong length: skipped, so
+/// Lines of the wrong length (from a briefly longer format) are skipped, so
 /// browse takes those prints again.
 fn from_hex(s: &str) -> Option<Print> {
     let mut out = [0; Print::LEN];
@@ -121,10 +120,7 @@ mod tests {
     fn round_trips_and_skips_junk() {
         let dir = std::env::temp_dir().join(format!("wpal-prints-{}", std::process::id()));
         let mut p = Prints::load(&dir);
-        let mut print = Print {
-            shade: [0; 256],
-            color: [1, 2, 3],
-        };
+        let mut print = Print { shade: [0; 256] };
         print.shade[0] = 0xab;
         print.shade[255] = 7;
         p.insert("git:abc".into(), print, (3440, 1440));

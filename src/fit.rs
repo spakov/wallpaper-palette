@@ -33,6 +33,8 @@ pub struct Fit {
     pub upscale: f64,
     /// Fraction of the image cropped away, 0.0..1.0.
     pub crop: f64,
+    /// A flat image (a solid color): any size and shape fits.
+    pub flat: bool,
 }
 
 impl Fit {
@@ -57,6 +59,17 @@ impl Fit {
             level,
             upscale,
             crop,
+            flat: false,
+        }
+    }
+
+    /// The same fit, for a flat image: always good, since scaling a solid
+    /// color blurs nothing and cropping it loses nothing.
+    pub fn flat(self) -> Fit {
+        Fit {
+            level: Level::Good,
+            flat: true,
+            ..self
         }
     }
 
@@ -71,6 +84,9 @@ impl Fit {
 // R101: implementing `Display` is what makes `format!("{fit}")` work.
 impl fmt::Display for Fit {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        if self.flat {
+            return write!(f, "flat: fits");
+        }
         let mut parts = Vec::new();
         if self.upscale > 1.005 {
             parts.push(format!("upscaled {:.1}x", self.upscale));
@@ -109,6 +125,11 @@ mod tests {
     #[test]
     fn describe() {
         assert_eq!(Fit::of(3840, 2160, HD).to_string(), "fits");
+        let solid = Fit::of(64, 64, WIDE).flat();
+        assert_eq!(
+            (solid.level, solid.to_string().as_str()),
+            (Level::Good, "flat: fits")
+        );
         assert_eq!(Fit::of(3840, 2160, WIDE).to_string(), "crops 26%");
         assert_eq!(
             Fit::of(1920, 1080, WIDE).to_string(),

@@ -1,6 +1,6 @@
 //! `palette.toml`: the file you edit. Sources, displays, sets.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -28,6 +28,17 @@ pub struct Manifest {
     pub anchors: BTreeMap<(String, ImageRef), Anchor>,
     pub export: ExportOptions,
     pub apply: ApplyOptions,
+    /// Images you never want to see: browse, `ls` and `dupes` skip them.
+    pub hidden: BTreeSet<ImageRef>,
+}
+
+/// `[hidden]`: `images = ["src:path", ...]`. A table, so it can grow other
+/// ways to hide (patterns, say) without breaking existing files.
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct RawHidden {
+    #[serde(default)]
+    images: Vec<ImageRef>,
 }
 
 #[derive(Deserialize)]
@@ -47,6 +58,8 @@ struct RawManifest {
     /// `[crops."src:path"]` then `display = [x, y]`.
     #[serde(default)]
     crops: BTreeMap<ImageRef, BTreeMap<String, [f64; 2]>>,
+    #[serde(default)]
+    hidden: RawHidden,
 }
 
 /// A set entry: `"src:path"`. Also read: `{ image = "src:path", anchor = [x, y] }`,
@@ -135,6 +148,7 @@ impl TryFrom<RawManifest> for Manifest {
         }
 
         let m = Manifest {
+            hidden: raw.hidden.images.into_iter().collect(),
             sources: raw.sources,
             displays,
             sets,
@@ -488,6 +502,13 @@ impl Manifest {
                     }
                 }
             }
+        }
+        if let Some(img) = self
+            .hidden
+            .iter()
+            .find(|i| !self.sources.contains_key(&i.source))
+        {
+            bail!("[hidden] uses unknown source in {img}");
         }
         Ok(())
     }

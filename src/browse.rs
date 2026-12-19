@@ -169,13 +169,14 @@ fn pointer_shape(name: &str) -> String {
 // Preview worker: one background thread, talking over two channels.
 
 /// A thumbnail is specific to its image, its size on screen, and the crop
-/// frame drawn on it (display, anchor in thousandths).
+/// frame drawn on it (display, anchor in thousandths, and whether it's
+/// shown cut, as the screen would, instead of framed).
 #[derive(Clone, PartialEq)]
 struct Key {
     id: String,
     cols: u16,
     rows: u16,
-    frame: Option<(String, i32, i32)>,
+    frame: Option<(String, i32, i32, bool)>,
 }
 
 struct Request {
@@ -184,7 +185,9 @@ struct Request {
     content: String,
     load: Load,
     area: Size,
-    frame: Option<(crop::Layout, Anchor)>,
+    /// The crop to show, and whether to cut it out (`View::Shown`) rather
+    /// than frame it.
+    frame: Option<(crop::Layout, Anchor, bool)>,
 }
 
 /// (content id, fingerprint, pixel size).
@@ -284,7 +287,8 @@ fn render(
     }
     let d = last.as_ref().expect("set above");
     let img = match &req.frame {
-        Some((layout, anchor)) => draw_frame(&d.small, layout, *anchor),
+        Some((layout, anchor, false)) => draw_frame(&d.small, layout, *anchor),
+        Some((layout, anchor, true)) => cut_view(&d.small, layout, *anchor),
         None => d.small.clone(),
     };
     let protocol = picker.new_protocol(img, req.area, Resize::Fit(None))?;
@@ -357,6 +361,43 @@ fn draw_frame(img: &DynamicImage, layout: &crop::Layout, anchor: Anchor) -> Dyna
     DynamicImage::ImageRgba8(px)
 }
 
+/// Show only what the screens keep, as they'd show it. A span's pieces sit
+/// where its screens do, bezel gaps included, on black.
+fn cut_view(img: &DynamicImage, layout: &crop::Layout, anchor: Anchor) -> DynamicImage {
+    let keep = crop::regions(img.width(), img.height(), layout, anchor);
+    let (Some(first), Some((_, _, screen))) = (keep.first(), layout.screens.first()) else {
+        return img.clone();
+    };
+    if let [only] = keep.as_slice() {
+        return img.crop_imm(only.x, only.y, only.w, only.h);
+    }
+    // Image pixels per canvas pixel, as `regions` scaled them.
+    let scale = f64::from(first.w) / f64::from(screen.w);
+    let px = |v: u32| (f64::from(v) * scale).round() as u32;
+    let mut out = image::RgbaImage::from_pixel(
+        px(layout.canvas.w).max(1),
+        px(layout.canvas.h).max(1),
+        Rgba([0, 0, 0, 255]),
+    );
+    for (r, &(ox, oy, _)) in keep.iter().zip(&layout.screens) {
+        let piece = img.crop_imm(r.x, r.y, r.w, r.h).to_rgba8();
+        image::imageops::overlay(&mut out, &piece, i64::from(px(ox)), i64::from(px(oy)));
+    }
+    DynamicImage::ImageRgba8(out)
+}
+
+/// How the preview shows crops, beyond the ones an image already has.
+/// `o` cycles through them; browse remembers the choice.
+#[derive(Clone, Copy, PartialEq)]
+enum View {
+    /// Framed only when the image gets cut (a crop, or a span).
+    Plain,
+    /// A crop frame on every image.
+    Frames,
+    /// Every image cut as the screen shows it: nothing dimmed, no frame.
+    Shown,
+}
+
 // ---------------------------------------------------------------------------
 // App state
 
@@ -380,6 +421,8 @@ enum Mode {
     NewSet,
     Rename,
     ConfirmDelete,
+    /// "Hide this image?": enter hides it, anything else doesn't.
+    ConfirmHide,
     /// Moving the selected image's crop frame.
     Crop,
 }
@@ -523,8 +566,8 @@ struct App<'a> {
     filter: String,
     source: Option<String>,
     used_only: bool,
-    /// Show the crop frame on every image, not just cropped ones.
-    overlay: bool,
+    /// Frames on every image, or every image as its screen shows it.
+    crop_view: View,
     /// The sets panel: an overlay where j/k pick the current set.
     sets_open: bool,
     help_open: bool,
@@ -598,7 +641,7 @@ impl<'a> App<'a> {
             filter: String::new(),
             source: None,
             used_only: false,
-            overlay: false,
+            crop_view: View::Plain,
             sets_open: false,
             help_open: false,
             repaint: false,
@@ -736,6 +779,14 @@ impl<'a> App<'a> {
     }
 
     /// Pixel size, from the fingerprint cache or the file on disk.
+    /// How item `i`, at `w`×`h`, fits a display. Flat images fit anything,
+    /// once we have their fingerprint to tell.
+    fn fit(&self, i: usize, w: u32, h: u32, display: crate::manifest::Size) -> Fit {
+        let fit = Fit::of(w, h, display);
+        let flat = (self.prints.get(&self.items[i].content)).is_some_and(Print::is_flat);
+        if flat { fit.flat() } else { fit }
+    }
+
     fn dims(&self, i: usize) -> Option<(u32, u32)> {
         let it = &self.items[i];
         self.prints.dims(&it.content).or(it.dims)
@@ -841,7 +892,7 @@ impl<'a> App<'a> {
                 .flat_map(|c| self.by_content.get(c).unwrap_or(&no_items));
             let others: Vec<usize> = (same.iter().chain(alike))
                 .copied()
-                .filter(|&j| j != i)
+                .filter(|&j| j != i && !self.m.hidden.contains(&self.items[j].img))
                 .collect();
             if let Some(&j) = others.iter().find(|j| target.contains(j)) {
                 twins.insert(i, j);
@@ -904,6 +955,7 @@ impl<'a> App<'a> {
             .items
             .iter()
             .enumerate()
+            .filter(|(_, it)| !self.m.hidden.contains(&it.img))
             .filter(|(_, it)| self.source.as_ref().is_none_or(|s| *s == it.img.source))
             .filter(|(i, _)| {
                 needle.is_empty()
@@ -967,7 +1019,13 @@ impl<'a> App<'a> {
             .unwrap_or(Col::Name);
         self.marked = col(&s.marked).filter(|c| c.is_mark());
         self.used_only = s.used_only;
-        self.overlay = s.overlay;
+        self.crop_view = if s.as_shown {
+            View::Shown
+        } else if s.overlay {
+            View::Frames
+        } else {
+            View::Plain
+        };
         self.refresh_view();
         if let Some(id) = &s.selected
             && let Some(pos) = self.view.iter().position(|&i| self.items[i].id == *id)
@@ -990,7 +1048,8 @@ impl<'a> App<'a> {
             filter_column: Some(self.filter_col.word().into()),
             marked: self.marked.map(|c| c.word().into()),
             used_only: self.used_only,
-            overlay: self.overlay,
+            overlay: self.crop_view == View::Frames,
+            as_shown: self.crop_view == View::Shown,
         }
     }
 
@@ -1043,6 +1102,39 @@ impl<'a> App<'a> {
         self.toggle();
         if !before.is_empty() {
             self.status = format!("{} · {before}", self.status);
+        }
+    }
+
+    /// Ask before hiding: it's undone only by editing palette.toml. An
+    /// image in a set stays visible: hiding it would leave it on your
+    /// desktop with no way to see it here.
+    fn start_hide(&mut self) {
+        let Some(item) = self.selected() else { return };
+        let used = self
+            .m
+            .sets
+            .values()
+            .any(|d| d.values().any(|i| i.contains(&item.img)));
+        if used {
+            self.status = tr("in a set: remove it from every set first").into();
+            return;
+        }
+        self.mode = Mode::ConfirmHide;
+    }
+
+    fn hide(&mut self) {
+        let Some(id) = self.selected().map(|i| i.id.clone()) else {
+            return;
+        };
+        let at = self.list.selected().unwrap_or(0);
+        self.status = match self.apply(|doc| edit::hide(doc, &id)) {
+            Ok(_) => format!("{} {id}", tr("hidden:")),
+            Err(e) => format!("{e:#}"),
+        };
+        self.refresh_view();
+        // The next image moves up into its place: select that one.
+        if !self.view.is_empty() {
+            self.list.select(Some(at.min(self.view.len() - 1)));
         }
     }
 
@@ -1113,8 +1205,9 @@ impl<'a> App<'a> {
     // --- previews ---
 
     /// The crop frame to draw on the selected image, if any: while adjusting
-    /// it, in overlay mode, or when this image gets cut (a crop, or a span).
-    fn frame(&self) -> Option<(String, crop::Layout, Anchor)> {
+    /// it, with frames or the screen's view on, or when this image gets cut
+    /// (a crop, or a span). The bool: cut it out instead of framing it.
+    fn frame(&self) -> Option<(String, crop::Layout, Anchor, bool)> {
         let item = self.selected()?;
         let display = self.display_name()?;
         let layout = self.m.layout(display);
@@ -1123,9 +1216,12 @@ impl<'a> App<'a> {
         } else {
             self.m.anchor(display, &item.img)
         };
+        let cropping = self.mode == Mode::Crop;
+        // Crop mode always frames: you need to see what you're cutting.
+        let shown = self.crop_view == View::Shown && !cropping;
         let show =
-            self.mode == Mode::Crop || self.overlay || crate::imaging::needs_cut(&layout, anchor);
-        show.then(|| (display.clone(), layout, anchor))
+            cropping || self.crop_view != View::Plain || crate::imaging::needs_cut(&layout, anchor);
+        show.then(|| (display.clone(), layout, anchor, shown))
     }
 
     fn preview_key(&self, area: Rect) -> Option<Key> {
@@ -1135,7 +1231,7 @@ impl<'a> App<'a> {
             id: item.id.clone(),
             cols: area.width,
             rows: area.height,
-            frame: self.frame().map(|(d, _, a)| (d, milli(a.x), milli(a.y))),
+            frame: (self.frame()).map(|(d, _, a, shown)| (d, milli(a.x), milli(a.y), shown)),
         })
     }
 
@@ -1154,7 +1250,7 @@ impl<'a> App<'a> {
             .loader(&item.img, &self.m.sources[&item.img.source]);
         let area = Size::new(image_area.width, image_area.height);
         // If the worker is gone, there's nothing useful to do but not preview.
-        let frame = self.frame().map(|(_, l, a)| (l, a));
+        let frame = self.frame().map(|(_, l, a, shown)| (l, a, shown));
         let _ = self.tx.send(Request {
             key: key.clone(),
             content: item.content.clone(),
@@ -1264,6 +1360,13 @@ impl<'a> App<'a> {
                     self.delete_set();
                 }
                 self.mode = Mode::Normal;
+                true
+            }
+            Mode::ConfirmHide => {
+                self.mode = Mode::Normal;
+                if k.code == KeyCode::Enter {
+                    self.hide();
+                }
                 true
             }
             Mode::Filter | Mode::NewSet | Mode::Rename => {
@@ -1547,7 +1650,14 @@ impl<'a> App<'a> {
             KeyCode::Char('S') => self.sets_open = true,
             KeyCode::Char('s') => self.cycle_source(),
             KeyCode::Char('c') => self.start_crop(),
-            KeyCode::Char('o') => self.overlay = !self.overlay,
+            KeyCode::Char('x') => self.start_hide(),
+            KeyCode::Char('o') => {
+                self.crop_view = match self.crop_view {
+                    View::Plain => View::Frames,
+                    View::Frames => View::Shown,
+                    View::Shown => View::Plain,
+                };
+            }
             KeyCode::Char('u') => {
                 self.used_only = !self.used_only;
                 self.refresh_view();
@@ -1749,7 +1859,11 @@ impl<'a> App<'a> {
             ("[ ]", "previous/next set"),
             ("S", "sets panel"),
             ("n r D", "new / rename+retag / delete set"),
-            ("o", "overlay: crop frame on every image"),
+            (
+                "o",
+                "view: crop frames on every image, then as screens show it, then off",
+            ),
+            ("x", "hide this image (listed in palette.toml's [hidden])"),
             ("d", "next display"),
             ("s", "cycle source"),
             ("u", "only this set (in order)"),
@@ -1815,6 +1929,11 @@ impl<'a> App<'a> {
         }
         if self.used_only {
             tag(tr("in set").into());
+        }
+        match self.crop_view {
+            View::Plain => {}
+            View::Frames => tag(tr("frames").into()),
+            View::Shown => tag(tr("as shown").into()),
         }
         right.push(Span::raw(tr("source: ")).style(self.t.dim));
         right.push(Span::raw(self.source.as_deref().unwrap_or(tr("all"))).bold());
@@ -1928,7 +2047,7 @@ impl<'a> App<'a> {
                         Col::Source => (it.dir.clone(), self.t.dim),
                         Col::Size => match (self.dims(i), display) {
                             (Some((iw, ih)), Some(d)) => {
-                                let style = match Fit::of(iw, ih, d).level {
+                                let style = match self.fit(i, iw, ih, d).level {
                                     Level::Good => self.t.good,
                                     Level::Ok => self.t.ok,
                                     Level::Bad => self.t.bad,
@@ -2033,7 +2152,10 @@ impl<'a> App<'a> {
             if !spans.is_empty() {
                 spans.push(Span::raw(" · ").style(self.t.dim));
             }
-            let fit = Fit::of(w, h, *size);
+            let fit = match self.selected_index() {
+                Some(i) => self.fit(i, w, h, *size),
+                None => Fit::of(w, h, *size),
+            };
             let (style, word) = match fit.level {
                 Level::Good => (self.t.good, ""),
                 Level::Ok => (self.t.ok, " (ok)"),
@@ -2086,6 +2208,12 @@ impl<'a> App<'a> {
                 Span::raw(format!("{}▏", self.input)),
                 Span::raw(tr("   Name #tag #tag")).style(self.t.dim),
             ]),
+            Mode::ConfirmHide => Line::from(vec![
+                Span::raw(tr("hide ")).style(self.t.bad),
+                Span::raw(self.selected().map_or("", |i| i.id.as_str())),
+                Span::raw(tr("? enter hides, esc cancels")).style(self.t.bad),
+                Span::raw(tr("   (to unhide: wpal config)")).style(self.t.dim),
+            ]),
             Mode::ConfirmDelete => Line::from(vec![
                 Span::raw(tr("delete ")).style(self.t.bad),
                 Span::raw(self.set_key().map_or("", String::as_str)),
@@ -2124,7 +2252,8 @@ impl App<'_> {
         let mut hints: Vec<(&str, &str, u8)> = vec![
             ("space", "add/remove", 9),
             ("c", "crop", 4),
-            ("o", "overlay", 1),
+            ("o", "view", 1),
+            ("x", "hide", 0),
             ("[ ]", "set", 6),
             ("S", "sets", 2),
             ("d", "display", 5),
@@ -2195,6 +2324,33 @@ fn write_atomic(path: &Path, text: &str) -> Result<()> {
 mod tests {
     use super::*;
     use crate::manifest::Size as Px;
+
+    #[test]
+    fn cut_view_keeps_only_what_screens_show() {
+        // 100x50, left half red, right half blue; anchored left on a square.
+        let img = DynamicImage::ImageRgba8(image::RgbaImage::from_fn(100, 50, |x, _| {
+            if x < 50 {
+                Rgba([255, 0, 0, 255])
+            } else {
+                Rgba([0, 0, 255, 255])
+            }
+        }));
+        let out = cut_view(
+            &img,
+            &crop::Layout::single(Px { w: 50, h: 50 }),
+            Anchor { x: 0.0, y: 0.5 },
+        );
+        assert_eq!((out.width(), out.height()), (50, 50));
+        assert_eq!(out.to_rgba8().get_pixel(49, 25).0, [255, 0, 0, 255]);
+        // Two square screens with a gap: both halves, black between them.
+        let span = crop::Layout::row(&[Px { w: 25, h: 25 }, Px { w: 25, h: 25 }], 10);
+        let out = cut_view(&img, &span, Anchor::CENTER).to_rgba8();
+        let (w, h) = out.dimensions();
+        assert!(w > h);
+        assert_eq!(out.get_pixel(0, h / 2).0, [255, 0, 0, 255]);
+        assert_eq!(out.get_pixel(w / 2, h / 2).0, [0, 0, 0, 255]);
+        assert_eq!(out.get_pixel(w - 1, h / 2).0, [0, 0, 255, 255]);
+    }
 
     #[test]
     fn frame_dims_what_gets_cut() {

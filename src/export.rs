@@ -7,9 +7,11 @@
 //! switches photos to JPEG (flat art stays PNG when that's smaller) and
 //! splits the files into parts that fit in one email.
 //!
-//! Images with a crop anchor are cut to the screen's shape. A span's images
-//! are cut into one piece per screen, in a subfolder per screen, with the
-//! same name in each so pieces pair up. Other images stay whole.
+//! An export is for one display's screens, so images are cut to their shape
+//! (centered, or where the crop anchor says), as browse's "as shown" view
+//! shows them. `--whole` keeps images whole, for screens you don't know;
+//! spans are cut regardless. A span's images become one piece per screen, in
+//! a subfolder per screen, with the same name in each so pieces pair up.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -22,9 +24,7 @@ use serde::Deserialize;
 
 use crate::applied::verify;
 use crate::crop::{Anchor, Layout};
-use crate::imaging::{
-    self, decode, encode_like, jpeg, needs_cut, pieces, shrink_to_cover, shrink_to_screen,
-};
+use crate::imaging::{self, decode, encode_like, jpeg, pieces, shrink_to_cover, shrink_to_screen};
 use crate::lock::Lock;
 use crate::manifest::Manifest;
 use crate::sources::{Cache, sha256_hex};
@@ -56,6 +56,8 @@ const EMAIL_QUALITIES: &[u8] = &[85, 75, 65];
 
 pub struct Options {
     pub email: bool,
+    /// Don't cut single-screen images to the screen's shape.
+    pub whole: bool,
     pub display: Option<String>,
     pub names: Naming,
 }
@@ -117,7 +119,7 @@ pub fn export(
             .zip(images.iter())
             .map(|(p, img)| (p, m.anchor(display, img)))
             .collect();
-        let encoded = imaging::par_map(&jobs, |(p, a)| encode(p, &layout, *a, opts.email))?;
+        let encoded = imaging::par_map(&jobs, |(p, a)| encode(p, &layout, *a, opts))?;
 
         let names = name_all(&encoded, opts.names, &mut seq);
         let base = if chosen.len() > 1 {
@@ -178,14 +180,21 @@ pub fn export(
     Ok(())
 }
 
+/// Does this image get cut? A span always does: it's in pieces. Otherwise
+/// only when its shape differs from the screen's, unless `--whole`.
+fn should_cut(w: u32, h: u32, layout: &Layout, whole: bool) -> bool {
+    layout.screens.len() > 1 || (!whole && crate::crop::slack(w, h, layout) != (false, false))
+}
+
 /// Decode, cut if needed, and re-encode one image.
-fn encode(path: &Path, layout: &Layout, anchor: Anchor, email: bool) -> Result<Encoded> {
+fn encode(path: &Path, layout: &Layout, anchor: Anchor, opts: &Options) -> Result<Encoded> {
+    let email = opts.email;
     let (img, format) = decode(path)?;
     let stem = path
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let cut = needs_cut(layout, anchor);
+    let cut = should_cut(img.width(), img.height(), layout, opts.whole);
     let parts = if cut {
         pieces(&img, layout, anchor)
     } else {
@@ -355,6 +364,19 @@ mod tests {
         }));
         let (ext, _) = email_encode(&[noisy], Some(ImageFormat::Png)).unwrap();
         assert_eq!(ext, "jpg");
+    }
+
+    #[test]
+    fn cuts_to_the_screen_unless_whole() {
+        use crate::manifest::Size;
+        let wide = Layout::single(Size { w: 3440, h: 1440 });
+        assert!(should_cut(3840, 2160, &wide, false)); // 16:9 on 21:9
+        assert!(!should_cut(3840, 2160, &wide, true));
+        assert!(!should_cut(3440, 1440, &wide, false)); // already that shape
+        assert!(!should_cut(6880, 2885, &wide, false)); // within 0.5%
+        let s = Size { w: 1920, h: 1200 };
+        let span = Layout::row(&[s, s], 80);
+        assert!(should_cut(3920, 1200, &span, true)); // spans always
     }
 
     #[test]

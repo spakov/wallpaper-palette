@@ -61,6 +61,28 @@ fn inline_anchor(v: &Value) -> Option<Anchor> {
     })
 }
 
+/// Hide an image: add it to `[hidden] images`, at the end of the file if
+/// there's no `[hidden]` yet. Returns false if it was hidden already.
+/// Unhiding is by hand: delete its line.
+pub fn hide(doc: &mut DocumentMut, image: &str) -> Result<bool> {
+    let hidden = doc
+        .entry("hidden")
+        .or_insert_with(|| Item::Table(Table::new()))
+        .as_table_mut()
+        .context("`hidden` isn't a table")?;
+    let arr = hidden
+        .entry("images")
+        .or_insert_with(|| value(Array::new()))
+        .as_array_mut()
+        .context("hidden.images isn't a list")?;
+    if arr.iter().any(|v| v.as_str() == Some(image)) {
+        return Ok(false);
+    }
+    arr.push(image);
+    tidy(arr);
+    Ok(true)
+}
+
 /// Create an empty set.
 pub fn new_set(doc: &mut DocumentMut, set: &str) -> Result<()> {
     if set.trim().is_empty() {
@@ -349,6 +371,22 @@ main = ["s:1", "s:2", "s:3"]
             assert!(!move_image(d, "B", "main", "s:1", -1).unwrap());
         });
         assert!(out.contains("\"s:1\",\n    \"s:3\",\n    \"s:2\""), "{out}");
+    }
+
+    #[test]
+    fn hide_adds_a_hidden_table_once() {
+        let out = edited(|d| {
+            assert!(hide(d, "a:2.png").unwrap());
+            assert!(hide(d, "a:3.png").unwrap());
+            assert!(!hide(d, "a:2.png").unwrap());
+        });
+        assert!(out.starts_with("# my comment survives"), "{out}");
+        assert!(
+            out.ends_with("\n[hidden]\nimages = [\n    \"a:2.png\",\n    \"a:3.png\",\n]\n"),
+            "{out}"
+        );
+        let m = crate::manifest::Manifest::parse(&out).unwrap();
+        assert_eq!(m.hidden.len(), 2);
     }
 
     #[test]

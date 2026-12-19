@@ -24,13 +24,17 @@ pub fn run(m: &Manifest, cache: &Cache, fetch: bool, alike: f64) -> Result<()> {
     let mut images: Vec<(ImageRef, String)> = Vec::new();
     for (name, src) in &m.sources {
         match cache.listing(name, src) {
-            Ok(listing) => images.extend(listing.into_iter().map(|(path, content)| {
-                let img = ImageRef {
-                    source: name.clone(),
-                    path,
-                };
-                (img, content)
-            })),
+            Ok(listing) => images.extend(
+                (listing.into_iter())
+                    .map(|(path, content)| {
+                        let img = ImageRef {
+                            source: name.clone(),
+                            path,
+                        };
+                        (img, content)
+                    })
+                    .filter(|(img, _)| !m.hidden.contains(img)),
+            ),
             Err(_) => say!("skipping {name}: not fetched yet (run `wpal sync`)"),
         }
     }
@@ -239,10 +243,7 @@ mod tests {
     fn print(seed: u8) -> Print {
         // A ramp whose direction depends on the seed: different seeds give
         // patterns that don't correlate.
-        let mut p = Print {
-            shade: [0; 256],
-            color: [0; 3],
-        };
+        let mut p = Print { shade: [0; 256] };
         for (i, v) in p.shade.iter_mut().enumerate() {
             let (x, y) = ((i % 16) as u8, (i / 16) as u8);
             *v = match seed {
