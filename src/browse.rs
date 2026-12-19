@@ -4,7 +4,7 @@
 //! and colored half-blocks when it doesn't. Decoding happens on a worker
 //! thread, so holding `j` never freezes the UI.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -35,6 +35,7 @@ use crate::imaging::{self, Print};
 use crate::manifest::{ImageRef, Manifest};
 use crate::prints::Prints;
 use crate::sources::{Cache, Load};
+use crate::table;
 
 /// Every style the UI uses, in one place, so there's a no-color variant.
 // R101: `Copy` on a struct of small values (Style is a few bytes) makes
@@ -49,6 +50,10 @@ struct Theme {
     good: Style,
     ok: Style,
     bad: Style,
+    /// The bottom line: a status bar.
+    bar: Style,
+    /// Keys named in the status bar.
+    key: Style,
     /// No colors: fit levels need words, since color can't carry them.
     plain: bool,
 }
@@ -61,12 +66,20 @@ impl Theme {
         let accent = Style::new().fg(Color::Magenta);
         Theme {
             accent,
-            selected: accent.add_modifier(Modifier::REVERSED),
+            // Undoes dim, so a gray (unused) row stays readable when selected.
+            selected: accent
+                .add_modifier(Modifier::REVERSED)
+                .remove_modifier(Modifier::DIM),
             member: Style::new().add_modifier(Modifier::BOLD),
             dim: Style::new().add_modifier(Modifier::DIM),
             good: Style::new().fg(Color::Green),
             ok: Style::new().fg(Color::Yellow),
             bad: Style::new().fg(Color::Red),
+            // From the 256-color grays, which every terminal shows the same
+            // way, unlike ANSI black (often the background itself). The bar
+            // sets its own text color, so it reads on light themes too.
+            bar: Style::new().bg(Color::Indexed(233)).fg(Color::Indexed(250)),
+            key: Style::new().fg(Color::White).add_modifier(Modifier::BOLD),
             plain: false,
         }
     }
@@ -84,6 +97,8 @@ impl Theme {
             good: Style::new(),
             ok: Style::new(),
             bad: bold,
+            bar: Style::new().add_modifier(Modifier::REVERSED),
+            key: bold,
             plain: true,
         }
     }
@@ -330,6 +345,8 @@ struct Item {
     id: String,
     /// What the bytes are, as `Cache::listing` names them.
     content: String,
+    /// Pixel size, if the file is on disk (read from its header: cheap).
+    dims: Option<(u32, u32)>,
     name: String,
     dir: String,
 }
@@ -347,8 +364,79 @@ enum Mode {
     Crop,
 }
 
+/// The list's columns, left to right. The two mark columns sit at the right
+/// edge, next to the preview, and stay put; the rest scroll sideways when
+/// the terminal is too narrow (`table::visible`).
+#[derive(Clone, Copy, PartialEq)]
+enum Col {
+    Name,
+    Source,
+    Size,
+    /// `*` in this set, `·` in another one.
+    Set,
+    /// `≈` looks like an image in this set, `~` like any other image.
+    Dup,
+    /// `@` on this display's wallpaper right now. KDE Plasma only: the
+    /// column doesn't exist elsewhere.
+    Wall,
+}
+
+impl Col {
+    const ALL: [Col; 6] = [
+        Col::Name,
+        Col::Source,
+        Col::Size,
+        Col::Set,
+        Col::Dup,
+        Col::Wall,
+    ];
+
+    /// Mark columns: one character, pinned to the right edge.
+    fn is_mark(self) -> bool {
+        matches!(self, Col::Set | Col::Dup | Col::Wall)
+    }
+
+    fn title(self) -> &'static str {
+        match self {
+            Col::Set => "*",
+            Col::Dup => "≈",
+            Col::Wall => "@",
+            Col::Name => "name",
+            Col::Source => "source",
+            Col::Size => "size",
+        }
+    }
+
+    /// The name used in the state file and the header.
+    fn word(self) -> &'static str {
+        match self {
+            Col::Set => "set",
+            Col::Dup => "dupes",
+            Col::Wall => "wallpaper",
+            Col::Name => "name",
+            Col::Source => "source",
+            Col::Size => "size",
+        }
+    }
+
+    fn from_word(word: &str) -> Option<Col> {
+        Col::ALL.into_iter().find(|c| c.word() == word)
+    }
+
+    /// Blank cells after the column's text.
+    fn gap(self) -> u16 {
+        if self.is_mark() { 1 } else { 2 }
+    }
+}
+
 struct Areas {
     header: Rect,
+    /// The status bar's text: the bar itself spans the whole `footer`.
+    footer_text: Rect,
+    /// The whole left pane, for overlays.
+    side: Rect,
+    /// Column titles, above the list.
+    columns: Rect,
     list: Rect,
     preview: Rect,
     image: Rect,
@@ -358,20 +446,31 @@ struct Areas {
     footer: Rect,
 }
 
-fn areas(area: Rect) -> Areas {
-    use Constraint::{Fill, Length, Percentage};
+/// Split the screen. `list_width` is what the list would like; it gets
+/// between 35% and half of the width, and the preview the rest.
+fn areas(area: Rect, list_width: u16) -> Areas {
+    use Constraint::{Fill, Length};
     // R101: destructuring an array: `areas()` returns [Rect; 3], we name each.
     let [header, body, footer] = Layout::vertical([Length(1), Fill(1), Length(1)]).areas(area);
-    let [list, preview] = Layout::horizontal([Percentage(40), Percentage(60)]).areas(body);
-    let inner = Block::new().borders(Borders::LEFT).inner(preview);
-    let inner = Rect {
-        x: inner.x + 1,
-        width: inner.width.saturating_sub(1),
-        ..inner
+    let low = area.width * 35 / 100;
+    let width = list_width.clamp(low, (area.width / 2).max(low));
+    let [side, preview] = Layout::horizontal([Length(width), Fill(1)]).areas(body);
+    // One blank cell between text and the screen's edges, which look soft
+    // on some monitors. (The mark columns' gap pads the list's right side.)
+    let pad = |r: Rect, left: u16, right: u16| Rect {
+        x: r.x + left.min(r.width),
+        width: r.width.saturating_sub(left + right),
+        ..r
     };
+    let [columns, list] = Layout::vertical([Length(1), Fill(1)]).areas(pad(side, 1, 0));
+    let inner = Block::new().borders(Borders::LEFT).inner(preview);
+    let inner = pad(inner, 1, 1);
     let [image, mark, info] = Layout::vertical([Fill(1), Length(1), Length(3)]).areas(inner);
     Areas {
-        header,
+        header: pad(header, 1, 1),
+        footer_text: pad(footer, 1, 1),
+        side,
+        columns,
         list,
         preview,
         image,
@@ -401,6 +500,9 @@ struct App<'a> {
     /// The sets panel: an overlay where j/k pick the current set.
     sets_open: bool,
     help_open: bool,
+    /// Clear the terminal before the next draw: images drawn with terminal
+    /// graphics aren't text, and only a full repaint removes them.
+    repaint: bool,
     set: usize,
     display: usize,
     mode: Mode,
@@ -412,8 +514,24 @@ struct App<'a> {
     requested: Option<Key>,
     /// The anchor being adjusted in crop mode, not yet saved.
     crop: Anchor,
+    /// Images on each screen's wallpaper now (screen -> ids), when we
+    /// can tell (KDE Plasma). None hides the `@` column.
+    wall: Option<HashMap<String, HashSet<String>>>,
+    /// The column `h`/`l` move between; `/` acts on it.
+    focus: Col,
+    /// The column the text filter searches.
+    filter_col: Col,
+    /// Only rows with a mark in this column (`/` on a mark column).
+    marked: Option<Col>,
     /// Item index by id (`source:path`).
     index: HashMap<String, usize>,
+    /// Items by content id: identical files share one.
+    by_content: HashMap<String, Vec<usize>>,
+    /// Look-alike links between content ids, both ways.
+    edges: HashMap<String, Vec<String>>,
+    /// Items that look like some other image (not one in this set): item
+    /// index -> that image's item index.
+    loose: HashMap<usize, usize>,
     prints: Prints,
     prints_rx: Receiver<Printed>,
     /// Items that look like an image in the current set and display: item
@@ -435,6 +553,7 @@ impl<'a> App<'a> {
     ) -> Result<Self> {
         let (tx, rx) = spawn_worker(picker);
         let (prints_tx, prints_rx) = mpsc::channel();
+        let wall = live_wallpapers(&m);
         let mut app = App {
             config,
             cache,
@@ -450,6 +569,7 @@ impl<'a> App<'a> {
             overlay: false,
             sets_open: false,
             help_open: false,
+            repaint: false,
             set: 0,
             display: 0,
             mode: Mode::Normal,
@@ -460,7 +580,14 @@ impl<'a> App<'a> {
             failed: None,
             requested: None,
             crop: Anchor::CENTER,
+            wall,
+            focus: Col::Name,
+            filter_col: Col::Name,
+            marked: None,
             index: HashMap::new(),
+            by_content: HashMap::new(),
+            edges: HashMap::new(),
+            loose: HashMap::new(),
             prints: Prints::load(&cache.root),
             prints_rx,
             twins: HashMap::new(),
@@ -469,6 +596,7 @@ impl<'a> App<'a> {
             t,
         };
         app.load_items();
+        app.build_edges();
         spawn_printer(app.unprinted_set_images(), prints_tx);
         app.refresh_view();
         Ok(app)
@@ -483,11 +611,17 @@ impl<'a> App<'a> {
             };
             for (rel, content) in listing {
                 let (dir, file) = rel.rsplit_once('/').unwrap_or(("", &rel));
+                let img = ImageRef {
+                    source: name.clone(),
+                    path: rel.clone(),
+                };
+                let path = self.cache.resolve(&img, src);
+                let dims = imagesize::size(&path)
+                    .ok()
+                    .map(|d| (d.width as u32, d.height as u32));
                 self.items.push(Item {
-                    img: ImageRef {
-                        source: name.clone(),
-                        path: rel.clone(),
-                    },
+                    img,
+                    dims,
                     id: format!("{name}:{rel}"),
                     content,
                     name: file.to_string(),
@@ -507,6 +641,139 @@ impl<'a> App<'a> {
             .collect();
     }
 
+    /// Link every pair of look-alikes among the images we have prints for.
+    fn build_edges(&mut self) {
+        self.by_content.clear();
+        for (i, it) in self.items.iter().enumerate() {
+            self.by_content
+                .entry(it.content.clone())
+                .or_default()
+                .push(i);
+        }
+        let printed: Vec<(&String, &Print)> = (self.by_content.keys())
+            .filter_map(|c| Some((c, self.prints.get(c)?)))
+            .collect();
+        let mut edges: HashMap<String, Vec<String>> = HashMap::new();
+        for (n, (a, pa)) in printed.iter().enumerate() {
+            for (b, pb) in &printed[n + 1..] {
+                if imaging::similarity(pa, pb) >= imaging::ALIKE {
+                    edges.entry(a.to_string()).or_default().push(b.to_string());
+                    edges.entry(b.to_string()).or_default().push(a.to_string());
+                }
+            }
+        }
+        self.edges = edges;
+    }
+
+    /// Learn a fingerprint, linking it to its look-alikes. Only compares the
+    /// new one against the rest, so it stays fast as prints trickle in.
+    /// Returns false if we knew it already.
+    fn learn(&mut self, content: String, print: Print, dims: (u32, u32)) -> bool {
+        if self.prints.has(&content) {
+            return false;
+        }
+        self.prints.insert(content.clone(), print, dims);
+        // R101: collect into a Vec first: it borrows `self.prints` and
+        // `self.by_content`, and that borrow has to end before we change
+        // `self.edges`.
+        let others: Vec<String> = (self.by_content.keys())
+            .filter(|c| **c != content)
+            .filter(|c| {
+                (self.prints.get(c))
+                    .is_some_and(|p| imaging::similarity(&print, p) >= imaging::ALIKE)
+            })
+            .cloned()
+            .collect();
+        for other in &others {
+            self.edges
+                .entry(other.clone())
+                .or_default()
+                .push(content.clone());
+        }
+        self.edges.insert(content, others);
+        true
+    }
+
+    /// Marks and filters depend on fingerprints: catch up after learning some.
+    fn after_learning(&mut self) {
+        if self.marked == Some(Col::Dup) {
+            self.refresh_view(); // rows may join the "only dupes" view
+        } else {
+            self.refresh_twins();
+        }
+    }
+
+    /// Pixel size, from the fingerprint cache or the file on disk.
+    fn dims(&self, i: usize) -> Option<(u32, u32)> {
+        let it = &self.items[i];
+        self.prints.dims(&it.content).or(it.dims)
+    }
+
+    /// The text a column shows for an item, which `/` searches.
+    fn cell_text(&self, i: usize, col: Col) -> String {
+        let it = &self.items[i];
+        match col {
+            Col::Name => it.name.clone(),
+            Col::Source => it.dir.clone(),
+            Col::Size => self
+                .dims(i)
+                .map_or_else(String::new, |(w, h)| format!("{w}x{h}")),
+            Col::Set | Col::Dup | Col::Wall => String::new(),
+        }
+    }
+
+    /// The columns there are: all of them, less `@` where we can't tell
+    /// what's on the wallpaper.
+    fn columns(&self) -> Vec<Col> {
+        (Col::ALL.into_iter())
+            .filter(|&c| c != Col::Wall || self.wall.is_some())
+            .collect()
+    }
+
+    /// Is this image on the current display's wallpaper now?
+    fn on_wallpaper(&self, it: &Item) -> bool {
+        let (Some(wall), Some(display)) = (&self.wall, self.display_name()) else {
+            return false;
+        };
+        (self.m.screens(display).iter())
+            .any(|s| wall.get(*s).is_some_and(|ids| ids.contains(&it.id)))
+    }
+
+    /// How wide each column would like to be, gap included. Measured over
+    /// the rows in view, so a filter or one source doesn't waste room on
+    /// names you can't see.
+    fn col_widths(&self) -> Vec<u16> {
+        let widest = |f: fn(&Item) -> &str| {
+            let w = (self.view.iter())
+                .map(|&i| f(&self.items[i]).chars().count())
+                .max();
+            u16::try_from(w.unwrap_or(0)).unwrap_or(u16::MAX)
+        };
+        let set = if self.used_only {
+            // Room for the set's numbers, in "in set" mode.
+            self.target().len().to_string().len() as u16
+        } else {
+            1
+        };
+        (self.columns().into_iter())
+            .map(|c| {
+                let text = match c {
+                    Col::Set => set,
+                    Col::Name => widest(|it| &it.name).max(4),
+                    Col::Source => widest(|it| &it.dir).max(6),
+                    Col::Size => 9, // "3840x2160"
+                    Col::Dup | Col::Wall => 1,
+                };
+                text + c.gap()
+            })
+            .collect()
+    }
+
+    /// The list's preferred width: everything, if the screen allows.
+    fn list_width(&self) -> u16 {
+        self.col_widths().iter().sum::<u16>() + 1
+    }
+
     /// Images in any set that have no fingerprint yet, once each.
     fn unprinted_set_images(&self) -> Vec<(String, Load)> {
         let mut seen = std::collections::HashSet::new();
@@ -522,30 +789,36 @@ impl<'a> App<'a> {
             .collect()
     }
 
-    /// Which items look like an image in the current set and display.
-    /// Identical bytes always count; otherwise both need a fingerprint,
-    /// which appears once an image has been previewed (or is in a set).
+    /// Which items look like an image in the current set and display (`≈`,
+    /// in `twins`), or like any other image (`~`, in `loose`). Identical
+    /// files always count; otherwise both need a fingerprint, which appears
+    /// once an image has been previewed, is in a set, or `wpal dupes` ran.
     fn refresh_twins(&mut self) {
-        let target: Vec<usize> = (self.target().iter())
+        let target: HashSet<usize> = (self.target().iter())
             .filter_map(|img| self.index.get(&img.to_string()).copied())
             .collect();
         let mut twins = HashMap::new();
+        let mut loose = HashMap::new();
+        // Empty lists to borrow when a lookup finds nothing.
+        let (no_items, no_links) = (Vec::new(), Vec::new());
         for (i, it) in self.items.iter().enumerate() {
-            let print = self.prints.get(&it.content);
-            // R101: `find` stops at the first match, like a loop with `break`.
-            let twin = target.iter().copied().find(|&t| {
-                let other = &self.items[t];
-                t != i
-                    && (other.content == it.content
-                        || print
-                            .zip(self.prints.get(&other.content))
-                            .is_some_and(|(a, b)| imaging::similarity(a, b) >= imaging::ALIKE))
-            });
-            if let Some(t) = twin {
-                twins.insert(i, t);
+            // Every other image that looks like this one: identical bytes
+            // first, then look-alikes.
+            let same = self.by_content.get(&it.content).unwrap_or(&no_items);
+            let alike = (self.edges.get(&it.content).unwrap_or(&no_links).iter())
+                .flat_map(|c| self.by_content.get(c).unwrap_or(&no_items));
+            let others: Vec<usize> = (same.iter().chain(alike))
+                .copied()
+                .filter(|&j| j != i)
+                .collect();
+            if let Some(&j) = others.iter().find(|j| target.contains(j)) {
+                twins.insert(i, j);
+            } else if let Some(&j) = others.first() {
+                loose.insert(i, j);
             }
         }
         self.twins = twins;
+        self.loose = loose;
     }
 
     // --- current selections ---
@@ -572,6 +845,12 @@ impl<'a> App<'a> {
         self.items.get(*t)
     }
 
+    /// Some other image the selected one looks like, if no image in this set.
+    fn selected_loose(&self) -> Option<&Item> {
+        let t = self.loose.get(&self.selected_index()?)?;
+        self.items.get(*t)
+    }
+
     /// Images in the current set on the current display, in order.
     fn target(&self) -> &[ImageRef] {
         let (Some(set), Some(display)) = (self.set_key(), self.display_name()) else {
@@ -582,8 +861,11 @@ impl<'a> App<'a> {
     }
 
     fn refresh_view(&mut self) {
+        // Marks first: the "only marked" filter reads them.
+        self.refresh_twins();
         let keep = self.selected().map(|i| i.id.clone());
         let needle = self.filter.to_lowercase();
+        let used = self.m.referenced_images();
         let target = self.target();
         // R101: building the new Vec borrows `self` immutably (target, items)…
         let view: Vec<usize> = self
@@ -591,7 +873,16 @@ impl<'a> App<'a> {
             .iter()
             .enumerate()
             .filter(|(_, it)| self.source.as_ref().is_none_or(|s| *s == it.img.source))
-            .filter(|(_, it)| needle.is_empty() || it.id.to_lowercase().contains(&needle))
+            .filter(|(i, _)| {
+                needle.is_empty()
+                    || (self.cell_text(*i, self.filter_col).to_lowercase()).contains(&needle)
+            })
+            .filter(|(i, it)| match self.marked {
+                Some(Col::Set) => used.contains(&it.img),
+                Some(Col::Dup) => self.twins.contains_key(i) || self.loose.contains_key(i),
+                Some(Col::Wall) => self.on_wallpaper(it),
+                _ => true,
+            })
             .filter(|(_, it)| !self.used_only || target.contains(&it.img))
             .map(|(i, _)| i)
             .collect();
@@ -610,9 +901,6 @@ impl<'a> App<'a> {
         } else {
             Some(pos)
         });
-        // The set or display may have changed, and with it what "in this
-        // set" means.
-        self.refresh_twins();
     }
 
     // --- state between sessions ---
@@ -635,6 +923,17 @@ impl<'a> App<'a> {
             .clone()
             .filter(|src| self.m.sources.contains_key(src));
         self.filter = s.filter.clone();
+        // R101: `and_then` chains two steps that may each come up empty.
+        // Only columns this session has: `@` may be gone (not on KDE now).
+        let cols = self.columns();
+        let col = |w: &Option<String>| {
+            (w.as_deref().and_then(Col::from_word)).filter(|c| cols.contains(c))
+        };
+        self.focus = col(&s.column).unwrap_or(Col::Name);
+        self.filter_col = col(&s.filter_column)
+            .filter(|c| !c.is_mark())
+            .unwrap_or(Col::Name);
+        self.marked = col(&s.marked).filter(|c| c.is_mark());
         self.used_only = s.used_only;
         self.overlay = s.overlay;
         self.refresh_view();
@@ -655,6 +954,9 @@ impl<'a> App<'a> {
             offset: self.list.offset(),
             source: self.source.clone(),
             filter: self.filter.clone(),
+            column: Some(self.focus.word().into()),
+            filter_column: Some(self.filter_col.word().into()),
+            marked: self.marked.map(|c| c.word().into()),
             used_only: self.used_only,
             overlay: self.overlay,
         }
@@ -821,11 +1123,10 @@ impl<'a> App<'a> {
     fn receive_prints(&mut self) {
         let mut any = false;
         while let Ok((content, print, dims)) = self.prints_rx.try_recv() {
-            self.prints.insert(content, print, dims);
-            any = true;
+            any |= self.learn(content, print, dims);
         }
         if any {
-            self.refresh_twins();
+            self.after_learning();
         }
     }
 
@@ -834,9 +1135,10 @@ impl<'a> App<'a> {
         let mut any = false;
         while let Ok(res) = self.rx.try_recv() {
             any = true;
-            if let Some((content, print, dims)) = res.print {
-                self.prints.insert(content, print, dims);
-                self.refresh_twins();
+            if let Some((content, print, dims)) = res.print
+                && self.learn(content, print, dims)
+            {
+                self.after_learning();
             }
             match res.result {
                 Ok(thumb) => {
@@ -856,11 +1158,13 @@ impl<'a> App<'a> {
     fn run(&mut self, terminal: &mut DefaultTerminal) -> Result<()> {
         loop {
             let size = terminal.size()?;
-            let a = areas(Rect::new(0, 0, size.width, size.height));
+            let a = areas(Rect::new(0, 0, size.width, size.height), self.list_width());
             self.list_height = a.list.height;
             self.request_preview(a.image);
             self.receive_prints();
-            if self.receive() {
+            // R101: `|` (not `||`) on bools runs both sides: `receive` has
+            // to happen whether or not a repaint was already due.
+            if self.receive() | std::mem::take(&mut self.repaint) {
                 // Graphics protocols draw outside ratatui's cell grid; a full
                 // repaint clears leftovers from the previous image.
                 terminal.clear()?;
@@ -883,6 +1187,7 @@ impl<'a> App<'a> {
     fn key(&mut self, k: KeyEvent) -> bool {
         if self.help_open {
             self.help_open = false;
+            self.repaint = true; // bring the preview back
             return true;
         }
         match self.mode {
@@ -1061,7 +1366,10 @@ impl<'a> App<'a> {
         match k.code {
             KeyCode::Char('q') => return Some(false),
             KeyCode::Char('c') if ctrl => return Some(false),
-            KeyCode::Char('?') => self.help_open = true,
+            KeyCode::Char('?') => {
+                self.help_open = true;
+                self.repaint = true; // help covers the preview: clear its image
+            }
             KeyCode::Char(']') => self.cycle_set(1),
             KeyCode::Char('[') => self.cycle_set(-1),
             KeyCode::Char('d') if !ctrl => {
@@ -1100,10 +1408,13 @@ impl<'a> App<'a> {
         let full = usize::from(self.list_height.saturating_sub(1)).max(1);
         match k.code {
             // Esc backs out of things (a filter); only q quits.
-            KeyCode::Esc if !self.filter.is_empty() => {
+            KeyCode::Esc if !self.filter.is_empty() || self.marked.is_some() => {
                 self.filter.clear();
+                self.marked = None;
                 self.refresh_view();
             }
+            KeyCode::Char('h') | KeyCode::Left => self.move_column(-1),
+            KeyCode::Char('l') | KeyCode::Right => self.move_column(1),
             KeyCode::Char('j') | KeyCode::Down => self.move_by(1),
             KeyCode::Char('k') | KeyCode::Up => self.move_by(-1),
             KeyCode::Char('d') if ctrl => self.move_by(page as isize),
@@ -1126,10 +1437,37 @@ impl<'a> App<'a> {
                 self.used_only = !self.used_only;
                 self.refresh_view();
             }
-            KeyCode::Char('/') => self.prompt(Mode::Filter, self.filter.clone()),
+            KeyCode::Char('/') => self.start_filter(),
             _ => {}
         }
         true
+    }
+
+    fn move_column(&mut self, delta: isize) {
+        let cols = self.columns();
+        let at = cols.iter().position(|&c| c == self.focus).unwrap_or(0);
+        self.focus = cols[at.saturating_add_signed(delta).min(cols.len() - 1)];
+    }
+
+    /// `/` filters by the focused column: text columns search, mark columns
+    /// toggle "only rows with a mark here".
+    fn start_filter(&mut self) {
+        if self.focus.is_mark() {
+            self.marked = if self.marked == Some(self.focus) {
+                None
+            } else {
+                Some(self.focus)
+            };
+            self.refresh_view();
+            return;
+        }
+        if self.filter_col != self.focus {
+            // One text filter at a time: a new column starts a new search.
+            self.filter.clear();
+            self.filter_col = self.focus;
+            self.refresh_view();
+        }
+        self.prompt(Mode::Filter, self.filter.clone());
     }
 
     fn move_by(&mut self, delta: isize) {
@@ -1171,16 +1509,42 @@ impl<'a> App<'a> {
     // --- drawing ---
 
     fn draw(&mut self, f: &mut Frame) {
-        let a = areas(f.area());
+        let a = areas(f.area(), self.list_width());
         let (left, center, right) = self.header();
+        // The count goes in the middle if there's room, else just after the
+        // set name, else nowhere: the set and filters matter more.
+        let (lw, cw, rw) = (
+            left.width() as u16,
+            center.width() as u16,
+            right.width() as u16,
+        );
+        let width = a.header.width;
+        let centered = width.saturating_sub(cw) / 2;
+        let at = if centered >= lw + 2 && centered + cw + 2 <= width.saturating_sub(rw) {
+            Some(centered)
+        } else if lw + 2 + cw + 2 + rw <= width {
+            Some(lw + 2)
+        } else {
+            None
+        };
         f.render_widget(left, a.header);
-        f.render_widget(center.centered(), a.header);
         f.render_widget(right.right_aligned(), a.header);
-        self.draw_list(f, a.list);
+        if let Some(x) = at {
+            let area = Rect {
+                x: a.header.x + x,
+                width: cw,
+                ..a.header
+            };
+            f.render_widget(center, area);
+        }
+        self.draw_list(f, a.columns, a.list);
         let cropping = self.mode == Mode::Crop;
+        // In crop mode the image and its frame are all that matter: fade
+        // everything else, bold and colors included, so the eye goes there.
+        // (j/k move the frame now, not the cursor; the faded list says so.)
+        let quiet = self.t.dim.remove_modifier(Modifier::BOLD);
         if cropping {
-            // j/k move the frame now, not the cursor: fade the list to say so.
-            f.buffer_mut().set_style(a.list, self.t.dim);
+            f.buffer_mut().set_style(a.side, quiet);
         }
         f.render_widget(
             Block::new()
@@ -1189,22 +1553,33 @@ impl<'a> App<'a> {
             a.preview,
         );
         self.draw_scrollbar(f, a.list, a.preview);
-        self.draw_preview(f, a.image, a.info);
+        if self.help_open {
+            // Help gets the whole width, so the preview steps aside.
+            let body = a.side.union(a.preview);
+            let width = body.width.min(76);
+            self.draw_help(f, Rect { width, ..body });
+        } else {
+            self.draw_preview(f, a.image, a.info);
+        }
         if let Some(item) = self.selected()
             && self.target().contains(&item.img)
+            && !self.help_open
         {
             f.render_widget(
-                Line::styled("*", self.t.accent.patch(self.t.member)).centered(),
+                Line::styled("*", self.t.good.patch(self.t.member)).centered(),
                 a.mark,
             );
         }
-        f.render_widget(self.footer(), a.footer);
-        // Overlays sit over the list, never over the preview: terminal
-        // graphics are drawn on top of text, and would cover them.
-        if self.help_open {
-            self.draw_help(f, a.list);
-        } else if self.sets_open {
-            self.draw_sets(f, a.list);
+        if cropping {
+            f.buffer_mut().set_style(a.mark.union(a.info), quiet);
+        }
+        // The status bar: its background first, then the text over it.
+        f.buffer_mut().set_style(a.footer, self.t.bar);
+        f.render_widget(self.footer(a.footer_text.width), a.footer_text);
+        // The sets panel sits over the list, never over the preview: terminal
+        // graphics are drawn on top of text, and would cover it.
+        if self.sets_open && !self.help_open {
+            self.draw_sets(f, a.side);
         }
     }
 
@@ -1244,10 +1619,10 @@ impl<'a> App<'a> {
             ("^d ^u / ^f ^b", "half / full page"),
             ("space", "add/remove in set + display"),
             ("J K", "reorder within set"),
-            (
-                "* · ≈",
-                "marks: in set / in another / looks like one in set",
-            ),
+            ("h l", "column; / filters by it"),
+            ("* ·", "in this set / in another set"),
+            ("≈ ~", "looks like one in this set / like another image"),
+            ("@", "on this display's wallpaper now (KDE Plasma)"),
             (
                 "c",
                 "crop frame: hjkl move (HJKL far), 0 center, space done",
@@ -1259,7 +1634,10 @@ impl<'a> App<'a> {
             ("d", "next display"),
             ("s", "cycle source"),
             ("u", "only this set (in order)"),
-            ("/", "filter, ^u clears, esc clears"),
+            (
+                "/",
+                "filter; on a mark column: only marked rows; esc clears",
+            ),
             ("q", "quit (syncs if changed)"),
         ];
         let lines: Vec<Line> = KEYS
@@ -1301,57 +1679,145 @@ impl<'a> App<'a> {
         if self.view.len() != self.items.len() {
             center.push(Span::raw(format!(" of {}", self.items.len())).style(self.t.dim));
         }
-        let mut tags = Vec::new();
+        let mut right = Vec::new();
+        let mut tag = |text: String| {
+            right.push(Span::raw(text).style(self.t.accent));
+            right.push(Span::raw("  "));
+        };
         if !self.filter.is_empty() {
-            tags.push(format!("/{}", self.filter));
+            tag(format!("/{} in {}", self.filter, self.filter_col.word()));
         }
-        if let Some(s) = &self.source {
-            tags.push(s.clone());
+        if let Some(c) = self.marked {
+            tag(format!("only {}", c.word()));
         }
         if self.used_only {
-            tags.push("in set".into());
+            tag("in set".into());
         }
-        let right = Line::raw(tags.join("  ")).style(self.t.dim);
+        right.push(Span::raw("source: ").style(self.t.dim));
+        right.push(Span::raw(self.source.as_deref().unwrap_or("all")).bold());
+        let right = Line::from(right);
         (Line::from(spans), Line::from(center), right)
     }
 
-    fn draw_list(&mut self, f: &mut Frame, area: Rect) {
+    fn draw_list(&mut self, f: &mut Frame, titles: Rect, area: Rect) {
         let target = self.target();
         let used = self.m.referenced_images();
-        let numbered = self.used_only;
+        let display = self.display_name().map(|d| self.m.displays[d].size);
+        let all = self.columns();
+        let pinned = all.iter().filter(|c| c.is_mark()).count();
+        let focus = all.iter().position(|&c| c == self.focus).unwrap_or(0);
+        let (strip, marks) = table::visible(&self.col_widths(), pinned, focus, area.width);
+        // Blank room between the strip and the marks, so the marks sit at
+        // the right edge, next to the preview. `None` stands for it.
+        let used_width: u16 = strip.iter().chain(&marks).map(|&(_, w)| w).sum();
+        let spacer = area.width.saturating_sub(used_width);
+        let cols: Vec<Option<(usize, u16)>> = (strip.into_iter().map(Some))
+            .chain(std::iter::once(None))
+            .chain(marks.into_iter().map(Some))
+            .collect();
+        // One cell: text cut to fit, padded, then the column's gap unstyled,
+        // so a highlighted title doesn't run into its neighbor.
+        let cell = |col: Col, width: u16, text: &str, style: Style| -> [Span<'static>; 2] {
+            let room = width.saturating_sub(col.gap());
+            let text = table::truncate(text, usize::from(room));
+            let pad = usize::from(room);
+            let gap = usize::from(width - room);
+            [
+                Span::styled(format!("{text:<pad$}"), style),
+                Span::raw(" ".repeat(gap)),
+            ]
+        };
+
+        // Column titles: the focused one highlighted, a filtered one underlined.
+        let mut head = Vec::new();
+        for &col_w in &cols {
+            let Some((c, w)) = col_w else {
+                head.push(Span::raw(" ".repeat(usize::from(spacer))));
+                continue;
+            };
+            let col = all[c];
+            let mut style = if col == self.focus {
+                self.t.selected
+            } else {
+                self.t.member
+            };
+            let filtered =
+                (col == self.filter_col && !self.filter.is_empty()) || self.marked == Some(col);
+            if filtered {
+                style = style.add_modifier(Modifier::UNDERLINED);
+            }
+            head.extend(cell(col, w, col.title(), style));
+        }
+        f.render_widget(Line::from(head), titles);
+
         let items: Vec<ListItem> = self
             .view
             .iter()
             .map(|&i| {
                 let it = &self.items[i];
-                // Plain ASCII/Latin-1 marks: some fonts ship blank glyphs for
-                // fancier symbols like U+25CF, and those never fall back.
                 let pos = target.iter().position(|t| *t == it.img);
-                let mark = if let (true, Some(n)) = (numbered, pos) {
-                    Span::styled(format!("{:>2} ", n + 1), self.t.accent.patch(self.t.member))
-                } else if pos.is_some() {
-                    Span::styled("* ", self.t.accent.patch(self.t.member))
-                } else if self.twins.contains_key(&i) {
-                    // U+2248 is in Monofur and most coding fonts.
-                    Span::styled("≈ ", self.t.ok)
+                // Green: in this set. Yellow: in another set. Gray: in none.
+                let (member, mark_style) = if pos.is_some() {
+                    (
+                        self.t.good.patch(self.t.member),
+                        self.t.good.patch(self.t.member),
+                    )
                 } else if used.contains(&it.img) {
-                    Span::raw("· ").style(self.t.dim)
+                    (self.t.ok, self.t.ok)
                 } else {
-                    Span::raw("  ")
+                    (self.t.dim, self.t.dim)
                 };
-                ListItem::new(Line::from(vec![
-                    mark,
-                    // R101: `if` is an expression, so it can pick a value inline.
-                    Span::styled(
-                        it.name.as_str(),
-                        if pos.is_some() {
-                            self.t.member
-                        } else {
-                            Style::new()
+                let mut spans = Vec::new();
+                for &col_w in &cols {
+                    let Some((c, w)) = col_w else {
+                        spans.push(Span::raw(" ".repeat(usize::from(spacer))));
+                        continue;
+                    };
+                    let col = all[c];
+                    // Plain ASCII/Latin-1 marks, plus U+2248, which is in the
+                    // standard fonts of every desktop. Some fonts ship blank
+                    // glyphs for fancier symbols like U+25CF, and those never
+                    // fall back.
+                    let (text, style): (String, Style) = match col {
+                        Col::Set => match pos {
+                            Some(n) if self.used_only => {
+                                (format!("{:>1$}", n + 1, usize::from(w - 1)), mark_style)
+                            }
+                            Some(_) => ("*".into(), mark_style),
+                            None if used.contains(&it.img) => ("·".into(), mark_style),
+                            None => (String::new(), Style::new()),
                         },
-                    ),
-                    Span::raw(format!("  {}", it.dir)).style(self.t.dim),
-                ]))
+                        Col::Dup => {
+                            if self.twins.contains_key(&i) {
+                                // Red: you already have this picture.
+                                ("≈".into(), self.t.bad)
+                            } else if self.loose.contains_key(&i) {
+                                ("~".into(), self.t.dim)
+                            } else {
+                                (String::new(), Style::new())
+                            }
+                        }
+                        Col::Wall if self.on_wallpaper(it) => {
+                            ("@".into(), self.t.accent.patch(self.t.member))
+                        }
+                        Col::Wall => (String::new(), Style::new()),
+                        Col::Name => (it.name.clone(), member),
+                        Col::Source => (it.dir.clone(), self.t.dim),
+                        Col::Size => match (self.dims(i), display) {
+                            (Some((iw, ih)), Some(d)) => {
+                                let style = match Fit::of(iw, ih, d).level {
+                                    Level::Good => self.t.good,
+                                    Level::Ok => self.t.ok,
+                                    Level::Bad => self.t.bad,
+                                };
+                                (format!("{iw}x{ih}"), style)
+                            }
+                            _ => (self.cell_text(i, Col::Size), self.t.dim),
+                        },
+                    };
+                    spans.extend(cell(col, w, &text, style));
+                }
+                ListItem::new(Line::from(spans))
             })
             .collect();
         let list = List::new(items).highlight_style(self.t.selected);
@@ -1365,6 +1831,7 @@ impl<'a> App<'a> {
         let height = usize::from(list.height);
         if self.view.len() > height {
             let bar_area = Rect {
+                y: list.y,
                 width: 1,
                 height: list.height,
                 ..border
@@ -1404,7 +1871,7 @@ impl<'a> App<'a> {
                     Span::raw(item.id.as_str()).style(self.t.dim),
                 ]),
                 self.fit_line(w, h),
-                self.membership(&item.img, self.selected_twin()),
+                self.membership(&item.img, self.selected_twin(), self.selected_loose()),
             ];
             f.render_widget(Paragraph::new(lines), info);
         } else {
@@ -1442,10 +1909,12 @@ impl<'a> App<'a> {
     }
 
     /// "Nord: main · Catppuccin Mocha: tv"
-    fn membership(&self, img: &ImageRef, twin: Option<&Item>) -> Line<'_> {
+    fn membership(&self, img: &ImageRef, twin: Option<&Item>, loose: Option<&Item>) -> Line<'_> {
         let mut spans = Vec::new();
         if let Some(t) = twin {
-            spans.push(Span::styled(format!("≈ looks like {}  ", t.id), self.t.ok));
+            spans.push(Span::styled(format!("≈ looks like {}  ", t.id), self.t.bad));
+        } else if let Some(t) = loose {
+            spans.push(Span::styled(format!("~ looks like {}  ", t.id), self.t.dim));
         }
         let mut parts = Vec::new();
         for (key, displays) in &self.m.sets {
@@ -1459,11 +1928,12 @@ impl<'a> App<'a> {
         Line::from(spans)
     }
 
-    fn footer(&self) -> Line<'_> {
+    fn footer(&self, width: u16) -> Line<'_> {
         match self.mode {
             Mode::Filter => Line::from(vec![
-                Span::raw("/").style(self.t.accent),
+                Span::raw(format!("/ in {}: ", self.filter_col.word())).style(self.t.key),
                 Span::raw(format!("{}▏", self.input)),
+                Span::raw("   enter keeps it, esc clears"),
             ]),
             Mode::NewSet | Mode::Rename => Line::from(vec![
                 Span::raw(if self.mode == Mode::NewSet {
@@ -1482,7 +1952,11 @@ impl<'a> App<'a> {
             ]),
             // Loud on purpose: a mode you can't see is a mode you can't leave.
             Mode::Crop => Line::from(vec![
-                Span::raw(" CROP ").style(self.t.accent.add_modifier(Modifier::REVERSED | Modifier::BOLD)),
+                Span::raw(" CROP ").style(
+                    self.t
+                        .accent
+                        .add_modifier(Modifier::REVERSED | Modifier::BOLD),
+                ),
                 Span::raw(format!("  {:.2}, {:.2}", self.crop.x, self.crop.y)),
                 Span::raw(match self.crop_axes() {
                     (true, false) => "   h l move  H L far  0 center",
@@ -1493,12 +1967,62 @@ impl<'a> App<'a> {
                 Span::raw("   esc/space: done (keeps it)").style(self.t.accent),
             ]),
             Mode::Normal if !self.status.is_empty() => Line::raw(self.status.as_str()),
-            Mode::Normal => Line::raw(
-                "space add/remove  c crop  o overlay  [ ] set  S sets  d display  / filter  ? keys  q quit",
-            )
-            .style(self.t.dim),
+            Mode::Normal => self.hints(width),
         }
     }
+}
+
+impl App<'_> {
+    /// The status bar's key reminders, as many as fit, least useful
+    /// dropped first. `?` and `q` always stay, so you can't get stuck.
+    fn hints(&self, width: u16) -> Line<'_> {
+        // (key, what it does, how much it matters)
+        const HINTS: &[(&str, &str, u8)] = &[
+            ("space", "add/remove", 9),
+            ("c", "crop", 4),
+            ("o", "overlay", 1),
+            ("[ ]", "set", 6),
+            ("S", "sets", 2),
+            ("d", "display", 5),
+            ("s", "source", 7),
+            ("h l", "column", 3),
+            ("/", "filter", 8),
+            ("?", "keys", 10),
+            ("q", "quit", 10),
+        ];
+        let sizes: Vec<(usize, u8)> = HINTS
+            .iter()
+            .map(|(k, what, rank)| (k.chars().count() + 1 + what.len(), *rank))
+            .collect();
+        let keep = table::hints_that_fit(&sizes, 2, usize::from(width));
+        let mut spans = Vec::new();
+        for (n, &i) in keep.iter().enumerate() {
+            let (k, what, _) = HINTS[i];
+            if n > 0 {
+                spans.push(Span::raw("  "));
+            }
+            spans.push(Span::styled(k, self.t.key));
+            spans.push(Span::raw(format!(" {what}")));
+        }
+        Line::from(spans)
+    }
+}
+
+/// What's on each screen's wallpaper now, as image ids per screen. None if
+/// we can't ask (not KDE Plasma, or it didn't answer): then browse has no
+/// `@` column at all, rather than one that's always empty.
+fn live_wallpapers(m: &Manifest) -> Option<HashMap<String, HashSet<String>>> {
+    let showing = crate::kde::Kde::detect()?.showing().ok()?;
+    let root = crate::applied::root().ok()?;
+    Some(
+        (m.displays.iter())
+            .filter(|(_, d)| d.span.is_empty()) // spans live in their members
+            .map(|(name, _)| {
+                let ids = crate::applied::live(&root, name, &showing);
+                (name.clone(), ids.into_iter().collect())
+            })
+            .collect(),
+    )
 }
 
 /// Write via a temp file + rename, so a crash never leaves half a config.

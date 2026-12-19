@@ -18,6 +18,13 @@ pub struct Kde {
     qdbus: &'static str,
 }
 
+/// One desktop's wallpaper.
+pub enum Showing {
+    Image(PathBuf),
+    /// A slideshow's folders.
+    Slides(Vec<PathBuf>),
+}
+
 impl Kde {
     /// Some(Kde) if we're in a Plasma session with a qdbus tool around.
     pub fn detect() -> Option<Kde> {
@@ -58,6 +65,23 @@ impl Kde {
     fn desktops(&self) -> Result<Vec<Desktop>> {
         let out = self.script(READ_DESKTOPS)?;
         serde_json::from_str(out.trim()).context("reading Plasma's desktops")
+    }
+
+    /// What each desktop's wallpaper shows right now. Only reads.
+    pub fn showing(&self) -> Result<Vec<Showing>> {
+        let shown = self.desktops()?.into_iter().filter_map(|d| {
+            match d.plugin.as_str() {
+                "org.kde.image" => d.config.get("Image").map(|u| Showing::Image(url_path(u))),
+                // Plasma doesn't record which slide is up, only the folders.
+                "org.kde.slideshow" => {
+                    let paths = d.config.get("SlidePaths")?;
+                    let dirs = paths.split(',').filter(|p| !p.is_empty()).map(url_path);
+                    Some(Showing::Slides(dirs.collect()))
+                }
+                _ => None, // a color, a plugin we don't know
+            }
+        });
+        Ok(shown.collect())
     }
 
     /// Point each display's screen at its applied folder. Returns the displays
@@ -227,6 +251,35 @@ fn file_url(p: &Path) -> String {
     url
 }
 
+/// A path from Plasma's config: a `file://` URL (percent-decoded) or a
+/// plain path, as `apply` writes for slideshows.
+fn url_path(s: &str) -> PathBuf {
+    let Some(rest) = s.strip_prefix("file://") else {
+        return PathBuf::from(s);
+    };
+    let bytes = rest.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        // R101: `get(..)` + `and_then` instead of indexing: a stray `%` at the
+        // end is kept as is instead of panicking.
+        let hex = (bytes.get(i + 1..i + 3))
+            .and_then(|h| std::str::from_utf8(h).ok())
+            .and_then(|h| u8::from_str_radix(h, 16).ok());
+        match (bytes[i], hex) {
+            (b'%', Some(b)) => {
+                out.push(b);
+                i += 3;
+            }
+            (b, _) => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    PathBuf::from(String::from_utf8_lossy(&out).into_owned())
+}
+
 // --- outputs (kscreen-doctor) ---
 
 #[derive(Debug, Deserialize)]
@@ -335,6 +388,14 @@ mod tests {
     fn literals_cannot_escape() {
         assert_eq!(lit(r#"a"); evil(); ("#), r#""a\"); evil(); (""#);
         assert_eq!(lit("x\ny"), r#""x\ny""#);
+    }
+
+    #[test]
+    fn urls_decode_back_to_paths() {
+        let p = Path::new("/home/me/a b#1?%.png");
+        assert_eq!(url_path(&file_url(p)), p);
+        assert_eq!(url_path("/plain/dir"), Path::new("/plain/dir"));
+        assert_eq!(url_path("file:///odd%"), Path::new("/odd%"));
     }
 
     #[test]

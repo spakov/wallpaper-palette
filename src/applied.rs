@@ -15,9 +15,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::imaging::{self, decode, encode_like, needs_cut, pieces, shrink_to_screen};
+use crate::kde::Showing;
 use crate::lock::Lock;
 use crate::manifest::{ImageRef, Manifest};
 use crate::sources::{Cache, sha256_file, sha256_hex};
@@ -44,6 +45,57 @@ struct Index<'a> {
 struct Entry {
     image: String,
     sha256: String,
+}
+
+/// Where applied folders live.
+pub fn root() -> Result<PathBuf> {
+    Ok(dirs::data_dir()
+        .context("no data directory on this platform")?
+        .join("wallpaper-palette/applied"))
+}
+
+/// The index, read back: only what `live` needs.
+#[derive(Deserialize)]
+struct IndexIn {
+    files: BTreeMap<String, EntryIn>,
+}
+
+#[derive(Deserialize)]
+struct EntryIn {
+    image: String,
+}
+
+/// Images (`source:path`) on a screen's wallpaper right now: the one shown,
+/// or all of a slideshow's. Empty unless the desktop really points at our
+/// folder for this screen, so a wallpaper you've changed by hand since
+/// `wpal apply` doesn't count.
+pub fn live(root: &Path, screen: &str, showing: &[Showing]) -> Vec<String> {
+    // `<root>/<screen>` is a link to the current folder; the desktop points
+    // at the folder itself, so compare real paths.
+    let Ok(dir) = fs::canonicalize(root.join(screen)) else {
+        return Vec::new();
+    };
+    let index = fs::read_to_string(dir.join(MARKER))
+        .ok()
+        .and_then(|text| toml::from_str::<IndexIn>(&text).ok());
+    let Some(index) = index else {
+        return Vec::new();
+    };
+    let ours = |p: &Path| fs::canonicalize(p).is_ok_and(|p| p == dir);
+    let mut out = Vec::new();
+    for s in showing {
+        match s {
+            Showing::Image(file) if file.parent().is_some_and(ours) => {
+                let name = file.file_name().unwrap_or_default().to_string_lossy();
+                out.extend(index.files.get(&*name).map(|e| e.image.clone()));
+            }
+            Showing::Slides(dirs) if dirs.iter().any(|d| ours(d)) => {
+                out.extend(index.files.values().map(|e| e.image.clone()));
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 /// Check a set's images against the lock: present, and unchanged.

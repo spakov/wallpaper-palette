@@ -31,19 +31,33 @@ Previews use sixel (foot, WezTerm, …), kitty or iTerm2 graphics, and fall back
 | `[` `]` / `S` | previous/next set / sets panel |
 | `n` / `r` / `D` | new / rename (and retag) / delete the current set |
 | `d` | next display |
-| `/` | filter (`^u` clears, `esc` clears) |
+| `h` `l` (`←` `→`) | move between columns |
+| `/` | filter by the current column; on `*` or `≈`, show only rows marked there. `esc` clears |
 | `s` / `u` | cycle source / show only the current set, in order |
 | `?` / `q` | all keys / quit (syncs if anything changed). `esc` never quits |
 
-The top center shows your position and the match count (`3/11 of 271` when filtered). A `*` under the preview means the image is in the current set and display. Browse reopens where you left off: set, display, selection, scroll and filter, saved per `palette.toml` in your state dir (`~/.local/state/wallpaper-palette/`). Fit is rated per display: green fits, yellow is acceptable (slight upscale, or ≤35% cropped, like 16:9 on an ultrawide), red is blurry (upscaled >1.5x) or heavily cropped. `sync` reports the yellow and red ones.
+The list has columns:
+
+| Column | Shows |
+|---|---|
+| name | the file name: green if in the current set and display, yellow if in another set, gray if in none |
+| source | where it comes from |
+| size | pixels, colored by fit on the current display |
+| `*` | `*` in the current set and display (numbers with `u`, in order), `·` in another set; colored like the name |
+| `≈` | `≈` (red) looks like an image already in the current set, `~` looks like another image |
+| `@` | on the current display's wallpaper right now: the picture, or every image in its slideshow (Plasma doesn't say which slide is up). KDE Plasma only; elsewhere the column isn't there |
+
+The mark columns sit at the right edge, next to the preview, so they're in view while you look at the picture. `h` and `l` move between columns; the current one's title is highlighted, and a filtered one is underlined. You start on the name column, so `/` searches names unless you move. When the terminal is narrow, the list scrolls sideways to the column you're on; the mark columns always stay. When it's wide, the list grows to show every column, up to half the screen.
+
+The header shows the set and display, your position and the match count (`3/11 of 271` when filtered), any filters, and the source you're looking at (`source: all`, or one name; `s` cycles). The bottom line is a status bar: key reminders, as many as fit, and messages. A `*` under the preview means the image is in the current set and display. Browse reopens where you left off: set, display, selection, scroll, column and filters, saved per `palette.toml` in your state dir (`~/.local/state/wallpaper-palette/`). Fit is rated per display: green fits, yellow is acceptable (slight upscale, or ≤35% cropped, like 16:9 on an ultrawide), red is blurry (upscaled >1.5x) or heavily cropped. `sync` reports the yellow and red ones.
 
 If the colors are hard to read in your terminal, use `--no-color` or set `NO_COLOR=1`. Then only bold and reverse video are used, and fit levels are spelled out (`(ok)`, `(bad)`). Previews still show the image.
 
-In the list, `*` and **bold** = in the current set and display, `·` = used in another set, `≈` = looks like an image already in the current set; with `u`, numbers show the order. Edits are written to `palette.toml` immediately and keep your comments.
+Edits are written to `palette.toml` immediately and keep your comments.
 
 ### Duplicates
 
-Repos often carry the same picture under different names, resized or re-encoded. `≈` flags these, and the preview names the image it looks like. Adding one anyway says so too.
+Repos often carry the same picture under different names, resized or re-encoded. `≈` flags ones that look like an image already in your set, `~` ones that look like any other image, and the preview names the image it looks like. Adding one anyway says so too.
 
 - Identical files are spotted from git's own file ids, before anything is downloaded.
 - Otherwise browse compares fingerprints: a 16x16 grayscale thumbnail per image, compared by correlation. Shrunk, re-encoded, recolored and slightly cropped copies match; different pictures in the same style don't.

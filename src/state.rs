@@ -24,6 +24,11 @@ pub struct Saved {
     pub offset: usize,
     pub source: Option<String>,
     pub filter: String,
+    /// Column names: the focused one, the one the filter searches, and the
+    /// mark column whose rows alone are shown.
+    pub column: Option<String>,
+    pub filter_column: Option<String>,
+    pub marked: Option<String>,
     pub used_only: bool,
     pub overlay: bool,
 }

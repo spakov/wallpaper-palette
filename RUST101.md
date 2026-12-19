@@ -6,7 +6,7 @@ This project doubles as a Rust tour. Every lesson in the code is a comment start
 grep -rn R101 src/
 ```
 
-Read the files in this order: `main.rs` → `manifest.rs` → `lock.rs` → `sources.rs` → `export.rs`. Then for step 2: `edit.rs` → `browse.rs`. Step 3: `applied.rs` → `kde.rs` → `export.rs`. Crops and spans: `crop.rs` (pure geometry; read its tests first) → `imaging.rs` → `draw_frame` in `browse.rs`. Duplicates: `fingerprint` and `similarity` in `imaging.rs` → `prints.rs` → `refresh_twins` and `spawn_printer` in `browse.rs` → `dupes.rs` (a union-find, and a progress counter shared by threads).
+Read the files in this order: `main.rs` → `manifest.rs` → `lock.rs` → `sources.rs` → `export.rs`. Then for step 2: `edit.rs` → `browse.rs`. Step 3: `applied.rs` → `kde.rs` → `export.rs`. Crops and spans: `crop.rs` (pure geometry; read its tests first) → `imaging.rs` → `draw_frame` in `browse.rs`. Duplicates: `fingerprint` and `similarity` in `imaging.rs` → `prints.rs` → `refresh_twins` and `spawn_printer` in `browse.rs` → `dupes.rs` (a union-find, and a progress counter shared by threads). Layout: `table.rs` (pure functions for fitting columns and hints into any width; read its tests first) → `draw_list` and `hints` in `browse.rs`.
 
 ## The vibe, in one paragraph
 

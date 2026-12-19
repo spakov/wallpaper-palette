@@ -26,6 +26,7 @@ mod manifest;
 mod prints;
 mod sources;
 mod state;
+mod table;
 
 use std::collections::BTreeSet;
 use std::io::IsTerminal;
@@ -159,7 +160,7 @@ fn run() -> Result<()> {
             say!("config  {}", config.display());
             say!("lock    {}", lock_path.display());
             say!("cache   {}", cache.root.display());
-            say!("applied {}", applied_root()?.display());
+            say!("applied {}", applied::root()?.display());
             Ok(())
         }
         Cmd::Sync { update, sources } => {
@@ -192,7 +193,7 @@ fn run() -> Result<()> {
             let kde = kde::Kde::detect().context("--restore needs a KDE Plasma session")?;
             let file = kde::restore_file().context("no state directory on this platform")?;
             if kde.restore(&file)? {
-                applied::clear(&applied_root()?)?;
+                applied::clear(&applied::root()?)?;
                 say!("restored your previous wallpapers");
             } else {
                 say!("nothing to restore (wpal hasn't changed your wallpaper)");
@@ -207,7 +208,7 @@ fn run() -> Result<()> {
             let key = key.clone();
             ensure_ready(&m, &cache, &lock_path, &key, color)?;
             let lock = Lock::load(&lock_path)?;
-            let root = applied_root()?;
+            let root = applied::root()?;
             let applied = applied::materialize(&m, &cache, &lock, &key, &root)?;
             // R101: a `match` that evaluates to a value: whichever backend ran
             // tells us which displays it actually set.
@@ -285,12 +286,6 @@ fn ensure_ready(
         sync(m, cache, lock_path, false, &[], color)?;
     }
     Ok(())
-}
-
-fn applied_root() -> Result<PathBuf> {
-    Ok(dirs::data_dir()
-        .context("no data directory on this platform")?
-        .join("wallpaper-palette/applied"))
 }
 
 fn init(config: &Path) -> Result<()> {
